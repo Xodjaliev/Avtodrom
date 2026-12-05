@@ -369,6 +369,7 @@ tr.best td{background:rgba(89,128,38,.07)}
 /* ---- Report ---- */
 .car-block{margin:16px 0; padding:16px 18px; border:1px solid var(--hairline);
   border-radius:var(--radius-panel); background:var(--card)}
+.car-thumb{display:block; height:56px; max-width:96px; object-fit:cover; border-radius:6px; border:1px solid var(--hairline)}
 .car-block h3{display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 0 4px}
 .plate{font-family:ui-monospace,"SF Mono",Menlo,monospace; letter-spacing:2px; font-weight:600;
   font-size:15px; background:var(--card); border:1px solid var(--line); padding:3px 10px;

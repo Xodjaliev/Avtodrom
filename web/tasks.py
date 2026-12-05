@@ -390,6 +390,12 @@ def run_processing_job(job_id: str) -> dict:
             start_line = ((job["line_x1"], job["line_y1"]), (job["line_x2"], job["line_y2"]))
             start_dir = job["crossing_direction"] if job.get("crossing_direction") is not None else 1
         logger.info(f"start_line={start_line} dir={start_dir} | finish_line={finish_line} dir={finish_dir}")
+        # Body numbers of the cars that matter; NULL (job made before this
+        # setting existed) = the configured default.
+        from config import TARGET_CAR_NUMBERS, parse_car_numbers
+        raw_numbers = job.get("car_numbers")
+        target_numbers = parse_car_numbers(TARGET_CAR_NUMBERS if raw_numbers is None else raw_numbers)
+        logger.info(f"target car numbers: {', '.join(target_numbers) or 'any'}")
 
         update_job_status(job_id=job_id, status="processing",
                           started_at=utcnow(), log_path=log_path)
@@ -429,6 +435,7 @@ def run_processing_job(job_id: str) -> dict:
             finish_line=finish_line,
             finish_direction=finish_dir,
             discontinuities=discontinuities,
+            target_numbers=target_numbers,
         )
 
         set_job_self_check(job_id, result.get("unpaired_start"), result.get("unpaired_finish"))

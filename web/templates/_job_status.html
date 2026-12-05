@@ -77,7 +77,7 @@
   </div>
 
   <div class="stat-row">
-    <div class="stat"><div class="v">{{ report.cars | selectattr('plate','ne','UNKNOWN') | list | length if report else 0 }}</div><div class="k">Машин с номером</div></div>
+    <div class="stat"><div class="v">{{ report.cars | selectattr('plate','ne','UNKNOWN') | list | length if report else 0 }}</div><div class="k" title="Машины, опознанные по цифре на кузове{% if report and report.car_numbers %} ({{ report.car_numbers }}){% endif %}">Опознано машин</div></div>
     <div class="stat"><div class="v">{{ report.total_laps if report else 0 }}</div><div class="k">Всего кругов</div></div>
     {% if report and report.best_lap %}
     <div class="stat wide"><div class="v">{{ report.best_lap.duration }}</div><div class="k">Лучший круг</div></div>
@@ -115,25 +115,32 @@
       <p class="hint">Проверьте положение линий старта и финиша и <a href="/jobs/{{ job.job_id }}/configure">запустите обработку заново</a>.</p>
     </div>
   {% else %}
+    {% if report.car_numbers %}
+    <p class="hint">Считаем машины с цифрами {{ report.car_numbers | replace(",", ", ") }} — и отдельно машины без цифры, их номер видно на фото.</p>
+    {% endif %}
     {% for car in report.cars %}
+    {% set has_photo = car.rows | selectattr('photo') | list %}
     <div class="car-block">
       <h3>
-        {% if car.plate != 'UNKNOWN' %}<span class="plate">{{ car.plate }}</span>{% else %}<span class="plate unknown">БЕЗ НОМЕРА</span>{% endif %}
+        {% if car.plate != 'UNKNOWN' %}<span class="plate">{{ car.plate }}</span>{% else %}<span class="plate unknown">БЕЗ ЦИФРЫ</span>{% endif %}
         <span class="chip small">{{ laps_ru(car.laps) }}</span>
         {% if car.plate != 'UNKNOWN' %}
-        <span class="confidence" title="Средняя уверенность распознавания номера по всем проездам этой машины. На подсчёт кругов не влияет.">номер распознан на {{ (car.confidence * 100) | round(0) | int }}%</span>
+        <span class="confidence" title="Уверенность распознавания по всем проездам этой машины. На подсчёт кругов не влияет.">распознано на {{ (car.confidence * 100) | round(0) | int }}%</span>
         {% endif %}
       </h3>
-      {% if car.plate == 'UNKNOWN' and car.rows | selectattr('evidence') | list %}
+      {% if car.plate == 'UNKNOWN' and has_photo %}
+      <p class="hint" style="margin:0 0 8px">Цифры на этих машинах нет — номер и машину видно на фото у каждого круга (нажмите, чтобы увеличить).</p>
+      {% elif car.plate == 'UNKNOWN' and car.rows | selectattr('evidence') | list %}
       <p class="hint" style="margin:0 0 8px">Откройте «Кадр» у любого круга — по скриншоту обычно видно, чья это машина.</p>
       {% endif %}
       <div class="table-scroll">
       <table class="grid">
-        <thead><tr><th>Круг</th><th>Старт</th><th>Финиш</th><th>Время круга</th><th><span class="vh">Действия</span></th></tr></thead>
+        <thead><tr><th>Круг</th>{% if has_photo %}<th>Фото</th>{% endif %}<th>Старт</th><th>Финиш</th><th>Время круга</th><th><span class="vh">Действия</span></th></tr></thead>
         <tbody>
         {% for r in car.rows %}
           <tr{% if r.is_best %} class="best"{% endif %}>
             <td class="t-num">{{ r.n }}</td>
+            {% if has_photo %}<td>{% if r.photo %}<a href="/evidence/{{ r.photo }}" target="_blank" title="Лучший кадр этой машины — открыть крупно"><img class="car-thumb" src="/evidence/{{ r.photo }}" alt="Фото машины, круг {{ r.n }}" loading="lazy"></a>{% endif %}</td>{% endif %}
             <td class="t-num">{{ r.start }}</td>
             <td class="t-num">{{ r.finish }}</td>
             <td class="t-num lap-time">{{ r.duration }}{% if r.is_best %}<span class="lap-flag">лучший</span>{% endif %}{% if r.flags %}<span class="lap-flag warn" title="{{ r.flag_text }}" aria-label="Проверьте: {{ r.flag_text }}">⚠ проверить</span>{% endif %}</td>

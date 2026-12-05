@@ -37,11 +37,12 @@ from config import (
     AUTH_ENABLED, AUTH_COOKIE_NAME, AUTH_COOKIE_SECURE, REMEMBER_DAYS,
     TIMESTAMP_OCR_ENABLED, TIMESTAMP_OCR_REGION, CAMERA_TIMEZONE,
     VIDEO_PART_GAP_TOLERANCE_SEC, VIDEO_PART_OVERLAP_TOLERANCE_SEC,
+    TARGET_CAR_NUMBERS, parse_car_numbers,
 )
 from db import (
     ensure_tables, create_web_job, list_jobs, get_job, set_job_lines,
     get_lap_report, update_job_status, set_job_parts, get_job_parts,
-    claim_job_for_assembly, mutate_job_parts,
+    claim_job_for_assembly, mutate_job_parts, set_job_car_numbers, last_car_numbers,
 )
 from utils.video_parts import (
     compute_boundary_issues, compute_chain, dt_to_epoch, extract_frame_for_lines,
@@ -781,8 +782,23 @@ def configure(request: Request, job_id: str):
             "default_direction": CROSSING_DIRECTION,
             "prev_lines": _previous_lines(job),
             "video_available": _video_available(job),
+            "car_numbers": _default_car_numbers(job),
         },
     )
+
+
+def _default_car_numbers(job: dict) -> str:
+    """Prefill for the "body numbers" field: this job's own list on a re-run,
+    else the list used last time, else the configured default."""
+    raw = job.get("car_numbers")
+    if raw is None:
+        try:
+            raw = last_car_numbers()
+        except Exception:
+            raw = None
+    if raw is None:
+        raw = TARGET_CAR_NUMBERS
+    return ", ".join(parse_car_numbers(raw))
 
 
 def _previous_lines(job: dict) -> Optional[dict]:
@@ -807,6 +823,8 @@ def start(
     # FINISH line (red)
     fx1: int = Form(...), fy1: int = Form(...), fx2: int = Form(...), fy2: int = Form(...),
     fdir: int = Form(1),
+    # Body numbers of the cars that matter ("1, 3"); empty = any number.
+    car_numbers: Optional[str] = Form(None),
 ):
     job = get_job(job_id)
     if not job:
@@ -821,6 +839,9 @@ def start(
     ):
         return RedirectResponse(f"/jobs/{job_id}/assemble", status_code=303)
     set_job_lines(job_id, (sx1, sy1, sx2, sy2), sdir, (fx1, fy1, fx2, fy2), fdir)
+    # A form without the field (old page) keeps the default list.
+    numbers = parse_car_numbers(TARGET_CAR_NUMBERS if car_numbers is None else car_numbers)
+    set_job_car_numbers(job_id, ",".join(numbers))
     _enqueue_job(job_id)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
@@ -1233,10 +1254,10 @@ def report_csv(job_id: str):
     report = get_lap_report(job_id)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["plate", "lap", "start", "finish", "lap_time"])
+    w.writerow(["car", "lap", "start", "finish", "lap_time", "photo"])
     for car in report["cars"]:
         for r in car["rows"]:
-            w.writerow([car["plate"], r["n"], r["start"], r["finish"], r["duration"]])
+            w.writerow([car["plate"], r["n"], r["start"], r["finish"], r["duration"], r.get("photo") or ""])
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),

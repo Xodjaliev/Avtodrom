@@ -141,6 +141,43 @@ CAR_NUMBER_MIN_VOTES = int(os.getenv("CAR_NUMBER_MIN_VOTES", 2))
 # Stop sampling the body number after this many successful reads per track.
 CAR_NUMBER_MAX_SAMPLES = int(os.getenv("CAR_NUMBER_MAX_SAMPLES", 8))
 
+# Body numbers of the cars that matter (comma-separated digits). Used as the
+# default for a new job; each job stores its own list (editable on the line
+# setup page). A reading of any other digit is rejected as an OCR error.
+# Empty = accept any 1-2 digit body number (old behaviour).
+TARGET_CAR_NUMBERS = os.getenv("TARGET_CAR_NUMBERS", "1,3")
+
+# Once the leading body number of a track has this many votes, stop reading it:
+# the car is identified and further OCR on it is wasted time.
+CAR_NUMBER_CONFIRM_VOTES = int(os.getenv("CAR_NUMBER_CONFIRM_VOTES", 3))
+
+# Body-number read attempts per track before giving up on it (a car without a
+# digit is never confirmed; this bounds the work spent on it).
+CAR_NUMBER_MAX_ATTEMPTS = int(os.getenv("CAR_NUMBER_MAX_ATTEMPTS", 30))
+
+# License-plate OCR. Off by default: the car without a body digit is identified
+# by a person from its best-angle photo attached to every lap, which is both
+# faster (plate OCR was the slowest stage) and more reliable.
+PLATE_OCR_ENABLED = os.getenv("PLATE_OCR_ENABLED", "false").lower() in ("1", "true", "yes")
+
+# Best-angle car photo attached to laps: the largest, sharpest view of the car
+# seen while it was tracked. Margin around the box, as a fraction of its size.
+CAR_PHOTO_ENABLED = os.getenv("CAR_PHOTO_ENABLED", "true").lower() in ("1", "true", "yes")
+CAR_PHOTO_PADDING = float(os.getenv("CAR_PHOTO_PADDING", 0.12))
+
+
+def parse_car_numbers(text) -> list:
+    """'1, 3;12' -> ['1', '3', '12']: 1-2 digit tokens, de-duplicated, in order."""
+    import re as _re
+    out = []
+    for tok in _re.split(r"[^0-9]+", str(text or "")):
+        if not tok:
+            continue
+        tok = tok.lstrip("0") or "0"
+        if len(tok) <= 2 and tok not in out:
+            out.append(tok)
+    return out
+
 # ============ Timestamp OCR (burned-in CCTV clock) ============
 
 # Read the real wall-clock time burned into the video (e.g. "05-26-2026 12:39:28")

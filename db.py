@@ -55,6 +55,8 @@ laps = Table(
     # JSON list of quality flags ("stitched", "near_end", "low_conf") set by
     # the pipeline; the report adds statistical ones ("outlier", "ident_weak").
     Column("flags", Text),
+    # Best-angle photo of the car (crop), shared by all laps of one track.
+    Column("photo_path", Text),
     Column("created_at", DateTime, default=utcnow)
 )
 
@@ -103,6 +105,8 @@ jobs = Table(
     # (START without FINISH / FINISH without START). NULL = not measured.
     Column("unpaired_start", Integer),
     Column("unpaired_finish", Integer),
+    # Body numbers of the cars that matter for this job ("1,3"); NULL = any.
+    Column("car_numbers", Text),
     # Multi-part recordings: JSON {"parts": [...], "analyzing": bool} while the
     # job is being assembled from several DVR files (see utils/video_parts.py).
     Column("parts_json", Text),
@@ -280,6 +284,24 @@ def set_job_lines(
                 fdir=finish_dir,
             )
         )
+
+
+def set_job_car_numbers(job_id: str, numbers: Optional[str]) -> None:
+    """Store the body numbers ("1,3") of the cars that matter for a job."""
+    with engine.begin() as conn:
+        conn.execute(update(jobs).where(jobs.c.job_id == job_id).values(car_numbers=numbers))
+
+
+def last_car_numbers() -> Optional[str]:
+    """Body-number list of the most recently configured job (form default)."""
+    with engine.begin() as conn:
+        row = conn.execute(
+            select(jobs.c.car_numbers)
+            .where(jobs.c.car_numbers.isnot(None))
+            .order_by(jobs.c.id.desc())
+            .limit(1)
+        ).first()
+    return row[0] if row else None
 
 
 def set_job_parts(job_id: str, parts_data: Dict[str, Any]) -> None:
@@ -477,6 +499,7 @@ def record_lap(
     start_clock: Optional[datetime] = None,
     finish_clock: Optional[datetime] = None,
     flags: Optional[str] = None,
+    photo_path: Optional[str] = None,
 ) -> int:
     """
     Record a lap crossing (with optional START/FINISH times and real clocks).
@@ -500,6 +523,7 @@ def record_lap(
             start_clock=start_clock,
             finish_clock=finish_clock,
             flags=flags,
+            photo_path=photo_path,
         ))
         # NOTE: cars.total_laps is intentionally NOT maintained here - reports
         # aggregate from the laps table directly, and plate reconciliation can
@@ -677,6 +701,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
             "duration": _fmt_duration(lap.get("lap_duration_seconds")),
             "duration_s": lap.get("lap_duration_seconds"),
             "evidence": os.path.basename(evidence) if evidence else None,
+            "photo": os.path.basename(lap["photo_path"]) if lap.get("photo_path") else None,
             "seek": seek,
             "flags": flags,
         })
@@ -732,6 +757,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         "best_lap": {"plate": best_overall[1], "duration": best_overall[2]} if best_overall else None,
         "session_start": _fmt_clock(job.get("session_start_clock")) if job else None,
         "session_end": _fmt_clock(job.get("session_end_clock")) if job else None,
+        "car_numbers": (job.get("car_numbers") or "") if job else "",
     }
 
 

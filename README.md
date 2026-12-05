@@ -43,6 +43,16 @@
 Быстрые тесты покрывают всё это без torch: `venv/bin/python -m pytest -m "not slow"` (в т.ч. симуляция траекторий в `tests/test_lap_sim.py`).
 
 
+## Какие машины считаются
+
+На странице линий есть поле **«Цифры на машинах»** (по умолчанию `1, 3`, из `TARGET_CAR_NUMBERS`).
+Машины с этими цифрами на кузове программа узнаёт сама («№1», «№3»); цифра не из списка
+считается ошибкой распознавания. Машины без цифры попадают в отчёт группой «Без цифры»
+с **фото с лучшего ракурса** у каждого круга — номер читается по снимку. Распознавание
+госномеров по умолчанию выключено (`PLATE_OCR_ENABLED=false`): оно было самым медленным
+этапом. Чтобы добавить машину, допишите её цифру в поле. Подсчёт кругов от распознавания
+не зависит — оно только подписывает, чей круг.
+
 ## Архитектура
 
 ```
@@ -96,7 +106,7 @@ venv/bin/python -m pip install -r requirements.txt
 ```
 
 > **GPU (опц.):** поставить CUDA-сборку torch до/после requirements:
-> `venv/bin/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121`
+> `venv/bin/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128`
 
 ---
 
@@ -172,6 +182,14 @@ venv/bin/uvicorn web.app:app --host 0.0.0.0 --port 8000
 cd C:\path\to\AvtoDrom
 python -m venv venv
 venv\Scripts\python.exe -m pip install -r requirements.txt
+# Видеокарта NVIDIA: CUDA-сборка torch (иначе всё пойдёт на процессоре — в разы медленнее).
+# requirements.lock.txt собран на Mac — его torch на Windows не подходит.
+venv\Scripts\python.exe -m pip install --force-reinstall torch torchvision --index-url https://download.pytorch.org/whl/cu128
+venv\Scripts\python.exe -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+# Настройки для видеокарты: строки из .env.predator.example -> в .env
+# Замер скорости на этом компьютере (подобрать YOLO_IMGSZ):
+venv\Scripts\python.exe tools\bench.py D:\video\запись.mp4 --imgsz 640,960,1280
 
 # Redis на Windows: Memurai / Docker Desktop / WSL2 (нативного Redis нет).
 # Воркер ОБЯЗАТЕЛЬНО с SimpleWorker (на Windows нет fork()):

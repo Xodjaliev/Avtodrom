@@ -50,6 +50,8 @@ from config import (
     TRACK_MATCH_THRESH, AGNOSTIC_NMS,
     CAR_NUMBER_ENABLED, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF,
     CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES,
+    CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
+    CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
 )
 from db import upsert_car, record_lap, update_track_plate, get_car_lap_summary, utcnow
 from utils.plate_ocr import get_recognizer, PlateVoter, CarNumberVoter
@@ -120,7 +122,16 @@ def stream_video_frames(
     processed_count = 0
     try:
         while True:
-            ret, frame = cap.read()
+            # Only every frame_interval-th frame is analysed. grab() advances
+            # the stream without converting the frame to a BGR image, which on
+            # 2K/4K CCTV video is a large share of the decode cost; retrieve()
+            # does the conversion only for the frames we actually use.
+            if not cap.grab():
+                break
+            if frame_count % frame_interval != 0:
+                frame_count += 1
+                continue
+            ret, frame = cap.retrieve()
             if not ret:
                 break
 
@@ -340,6 +351,26 @@ def create_evidence_image(
 
 # ============ Plate sampling helper ============
 
+def _number_confirmed(number_voter: CarNumberVoter, track_id: int) -> bool:
+    """True once the track's leading body number has enough votes to stop reading."""
+    num, _conf, votes = number_voter.consensus(track_id)
+    return num is not None and votes >= CAR_NUMBER_CONFIRM_VOTES
+
+
+def _read_target_number(
+    recognizer, crop: np.ndarray, targets: Optional[set]
+) -> Tuple[Optional[str], float]:
+    """Body-number read accepting only the job's target digits.
+
+    OCR still sees all digits (restricting its alphabet would force a 7 into a
+    1); a digit outside the target list is treated as a misread and dropped.
+    """
+    num, conf = recognizer.read_car_number(crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF)
+    if num and targets and num not in targets:
+        return None, 0.0
+    return num, conf
+
+
 def _maybe_sample_plate(
     recognizer,
     voter: PlateVoter,
@@ -348,17 +379,26 @@ def _maybe_sample_plate(
     det: Dict[str, Any],
     track_meta: Dict[str, Any],
     frame_count: int,
+    targets: Optional[set] = None,
 ) -> None:
     """
     Throttled per-track identity read feeding the voters.
 
-    Reads the license plate AND (for the school fleet) the big body digit.
-    Only reads every PLATE_READ_EVERY_N_FRAMES frames, skips tiny boxes and
-    caps total samples per track to bound work on long videos.
+    Reads the big body digit (school fleet) until the car is identified, and -
+    only when PLATE_OCR_ENABLED - the license plate. Skips tiny boxes, reads a
+    far car every PLATE_READ_EVERY_N_FRAMES frames and caps attempts per track,
+    so OCR time is spent only on cars that are not identified yet.
     """
-    if not recognizer.available:
+    want_number = (
+        CAR_NUMBER_ENABLED
+        and not _number_confirmed(number_voter, det['track_id'])
+        and number_voter.votes_total(det['track_id']) < CAR_NUMBER_MAX_SAMPLES
+        and track_meta.get('num_attempts', 0) < CAR_NUMBER_MAX_ATTEMPTS
+    )
+    want_plate = PLATE_OCR_ENABLED and track_meta['plate_samples'] < PLATE_MAX_SAMPLES_PER_TRACK
+    if not (want_number or want_plate):
         return
-    if track_meta['plate_samples'] >= PLATE_MAX_SAMPLES_PER_TRACK:
+    if not recognizer.available:
         return
 
     bbox = det['bbox']
@@ -367,7 +407,7 @@ def _maybe_sample_plate(
     if box_h < PLATE_MIN_BBOX_HEIGHT:
         return
 
-    # Adaptive cadence: when the car is close (large box = readable plate),
+    # Adaptive cadence: when the car is close (large box = readable text),
     # sample every frame; when it's far, keep the cheaper N-frame cadence.
     every = 1 if box_h >= 2 * PLATE_MIN_BBOX_HEIGHT else PLATE_READ_EVERY_N_FRAMES
     if frame_count % every != 0:
@@ -381,27 +421,86 @@ def _maybe_sample_plate(
     track_id = det['track_id']
     quality = min(2.0, max(0.5, box_h / (2.0 * PLATE_MIN_BBOX_HEIGHT)))
 
-    # Body number (school car): digits-only scan. Two caps bound the cost:
-    # successful reads (school car confirmed) and total attempts (a regular
-    # car has no big digit - stop rescanning it after a dozen misses).
-    attempts = track_meta.setdefault('num_attempts', 0)
-    if (
-        CAR_NUMBER_ENABLED
-        and number_voter.votes_total(track_id) < CAR_NUMBER_MAX_SAMPLES
-        and attempts < 3 * CAR_NUMBER_MAX_SAMPLES
-    ):
-        track_meta['num_attempts'] = attempts + 1
-        num, nconf = recognizer.read_car_number(
-            crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF
-        )
+    if want_number:
+        track_meta['num_attempts'] = track_meta.get('num_attempts', 0) + 1
+        num, nconf = _read_target_number(recognizer, crop, targets)
         if num:
             number_voter.add(track_id, num, nconf, quality=quality)
 
-    text, conf = recognizer.read(crop)
-    if text != "UNKNOWN":
-        # Weight the vote by view quality: close-up reads count for more.
-        voter.add(track_id, text, conf, quality=quality)
-        track_meta['plate_samples'] += 1
+    if want_plate:
+        text, conf = recognizer.read(crop)
+        if text != "UNKNOWN":
+            # Weight the vote by view quality: close-up reads count for more.
+            voter.add(track_id, text, conf, quality=quality)
+            track_meta['plate_samples'] += 1
+
+
+# ============ Best-angle car photo ============
+
+def _photo_score(frame: np.ndarray, bbox) -> Tuple[float, float]:
+    """(score, area) of a car view: big, sharp and not cut by the frame edge wins."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = (int(v) for v in bbox)
+    x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+    bw, bh = x2 - x1, y2 - y1
+    if bw < 8 or bh < 8:
+        return 0.0, 0.0
+    area = float(bw * bh)
+    crop = frame[y1:y2, x1:x2]
+    # Sharpness on a small grey copy: cheap, and comparable across box sizes.
+    small = cv2.resize(crop, (160, max(8, int(160 * bh / bw))), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    sharp = min(1.0, float(cv2.Laplacian(gray, cv2.CV_64F).var()) / 200.0)
+    edge = 3
+    truncated = x1 <= edge or y1 <= edge or x2 >= w - edge or y2 >= h - edge
+    score = area * (0.4 + 0.6 * sharp) * (0.5 if truncated else 1.0)
+    return score, area
+
+
+def _update_best_photo(frame: np.ndarray, bbox, meta: Dict[str, Any]) -> None:
+    """Keep the best view of this car seen so far, as JPEG bytes in meta['photo']."""
+    best = meta.get('photo')
+    x1, y1, x2, y2 = (int(v) for v in bbox)
+    area_now = float(max(0, x2 - x1) * max(0, y2 - y1))
+    # A clearly smaller view can't win - skip scoring it (saves time).
+    if best and area_now < 0.85 * best['area']:
+        return
+    score, area = _photo_score(frame, bbox)
+    if score <= 0 or (best and score <= best['score']):
+        return
+    h, w = frame.shape[:2]
+    pad_x = int((x2 - x1) * CAR_PHOTO_PADDING)
+    pad_y = int((y2 - y1) * CAR_PHOTO_PADDING)
+    crop = frame[max(0, y1 - pad_y):min(h, y2 + pad_y), max(0, x1 - pad_x):min(w, x2 + pad_x)]
+    ok, buf = cv2.imencode('.jpg', crop, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if ok:
+        meta['photo'] = {'score': score, 'area': area, 'jpg': buf.tobytes()}
+
+
+def _photo_path(job_id: str, track_id: int) -> str:
+    return str(Path(EVIDENCE_DIR) / f"{job_id}_car{track_id}.jpg")
+
+
+def _flush_photo(job_id: str, track_id: int, meta: Dict[str, Any], keep: bool, logger=None) -> None:
+    """Write the track's best photo to disk (keep=True) or drop it, freeing memory.
+
+    The score is kept after writing, so a later, better view of the same car
+    (it came back into frame) replaces the file; a dropped photo resets it.
+    """
+    photo = meta.get('photo')
+    if not photo or photo.get('jpg') is None:
+        return
+    if keep:
+        try:
+            Path(EVIDENCE_DIR).mkdir(parents=True, exist_ok=True)
+            with open(_photo_path(job_id, track_id), 'wb') as f:
+                f.write(photo['jpg'])
+        except OSError as e:
+            if logger:
+                logger.warning(f"Could not save car photo for track {track_id}: {e}")
+        photo['jpg'] = None
+    else:
+        meta.pop('photo', None)
 
 
 def _track_identity(
@@ -487,6 +586,8 @@ def process_video(
     finish_line: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
     finish_direction: Optional[int] = None,
     discontinuities: Optional[List[float]] = None,
+    target_numbers: Optional[List[str]] = None,
+    max_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Process a video to detect and count laps - streaming, constant memory.
@@ -505,6 +606,10 @@ def process_video(
         discontinuities: compact-output offsets where source footage had a
             confirmed gap/unknown join. Tracking and unfinished laps are reset
             there so no lap can bridge missing video.
+        target_numbers: body numbers of the cars that matter (["1", "3"]).
+            A body-number reading outside this list is dropped as a misread.
+            None / empty = accept any number.
+        max_seconds: stop after this much video (benchmarks / quick tests).
 
     Returns a dict:
         status, total_tracks, total_laps, laps (list),
@@ -531,7 +636,13 @@ def process_video(
     )
 
     recognizer = get_recognizer()
-    logger.info(f"Plate OCR backend: {recognizer.engine if recognizer.available else 'disabled'}")
+    logger.info(f"OCR backend: {recognizer.engine if recognizer.available else 'disabled'}")
+    targets = set(target_numbers) if target_numbers else None
+    logger.info(
+        f"Body numbers: {', '.join(sorted(targets, key=int)) if targets else 'any'} | "
+        f"plate OCR {'on' if PLATE_OCR_ENABLED else 'off'} | "
+        f"car photos {'on' if CAR_PHOTO_ENABLED else 'off'}"
+    )
 
     # Progress throttling
     last_progress_t = 0.0
@@ -636,6 +747,8 @@ def process_video(
             frame = frame_info['frame']
             frame_idx = frame_info['frame_idx']
             timestamp_sec = frame_info['timestamp_sec']
+            if max_seconds is not None and timestamp_sec > max_seconds:
+                break
             expected_total = frame_info.get('expected_total', 0)
             processed_frames = frame_idx + 1
             expected_total_final = expected_total
@@ -654,8 +767,9 @@ def process_video(
                 stitcher.forget_all()
                 if hasattr(counter, "track_states"):
                     counter.track_states.clear()
-                for old_meta in track_data.values():
+                for old_tid, old_meta in track_data.items():
                     old_meta["reassigned_to"] = "discontinuity"
+                    _flush_photo(job_id, old_tid, old_meta, keep=old_tid in track_laps, logger=logger)
                 lost_logged.update(track_data.keys())
                 clock.reset()
                 logger.warning(
@@ -697,6 +811,8 @@ def process_video(
                 if frame_idx - m.get('last_seen_frame', frame_idx) > MAX_STALE_FRAMES:
                     logger.info(f"Track {tid} lost (not seen for >{MAX_STALE_FRAMES} frames)")
                     lost_logged.add(tid)
+                    # Save the photo of a car that made laps; forget the others'.
+                    _flush_photo(job_id, tid, m, keep=tid in track_laps, logger=logger)
 
             for det in detections:
                 track_id = det['cid']
@@ -731,12 +847,16 @@ def process_video(
                 # detected confidently at least once may produce laps.
                 eligible = meta['max_conf'] >= DETECTION_CONFIDENCE
 
-                # Sample plate + body number for the voters (throttled inside).
+                # Sample body number (+ plate if enabled) for the voters, and
+                # keep the best view of the car for the report photo.
                 if eligible:
                     det_for_ocr = dict(det, track_id=track_id)
                     _maybe_sample_plate(
-                        recognizer, voter, number_voter, frame, det_for_ocr, meta, frame_idx
+                        recognizer, voter, number_voter, frame, det_for_ocr, meta, frame_idx,
+                        targets=targets,
                     )
+                    if CAR_PHOTO_ENABLED:
+                        _update_best_photo(frame, det['bbox'], meta)
 
                 # Lap check. Two-line mode returns a lap (with start/finish) on
                 # FINISH crossing; single-line returns a lap on each crossing.
@@ -788,13 +908,15 @@ def process_video(
                 x2, y2 = min(w, x2), min(h, y2)
                 vehicle_crop = frame[y1:y2, x1:x2]
 
-                direct_plate, direct_conf = recognizer.read(vehicle_crop)
-                if direct_plate != "UNKNOWN":
-                    voter.add(track_id, direct_plate, direct_conf)
-                if CAR_NUMBER_ENABLED:
-                    dnum, dnconf = recognizer.read_car_number(
-                        vehicle_crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF
-                    )
+                direct_plate, direct_conf = "UNKNOWN", 0.0
+                if PLATE_OCR_ENABLED:
+                    direct_plate, direct_conf = recognizer.read(vehicle_crop)
+                    if direct_plate != "UNKNOWN":
+                        voter.add(track_id, direct_plate, direct_conf)
+                # One more body-number look at the crossing, unless the car is
+                # already identified (then it would be wasted time).
+                if CAR_NUMBER_ENABLED and not _number_confirmed(number_voter, track_id):
+                    dnum, dnconf = _read_target_number(recognizer, vehicle_crop, targets)
                     if dnum:
                         number_voter.add(track_id, dnum, dnconf)
 
@@ -851,6 +973,7 @@ def process_video(
                     start_clock=start_clock,
                     finish_clock=finish_clock,
                     flags=json.dumps(flags) if flags else None,
+                    photo_path=_photo_path(job_id, track_id) if CAR_PHOTO_ENABLED else None,
                 )
                 track_laps.setdefault(track_id, []).append((lap_id, track_uuid))
 
@@ -867,6 +990,7 @@ def process_video(
                     'plate': plate_text,
                     'plate_confidence': plate_confidence,
                     'evidence_path': evidence_path,
+                    'photo_path': _photo_path(job_id, track_id) if CAR_PHOTO_ENABLED else None,
                     'car_id': car_id,
                     'flags': flags,
                 }
@@ -916,6 +1040,11 @@ def process_video(
         if debug_writer is not None:
             debug_writer.release()
             logger.info(f"DEBUG_VIDEO saved: {debug_path}")
+
+    # Best photos of cars still in view at the end (lost ones were saved already).
+    if CAR_PHOTO_ENABLED:
+        for tid, m in track_data.items():
+            _flush_photo(job_id, tid, m, keep=tid in track_laps, logger=logger)
 
     # Log cars that started a lap but never finished (incomplete at end of video).
     # Open laps dropped at an assembled-video gap are NOT counted as unpaired:
