@@ -1,0 +1,29 @@
+# ---- Secrets ----
+.env
+*.env
+!.env.example
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+venv/
+.venv/
+
+# ---- Models / weights (large, fetched separately) ----
+*.pt
+*.onnx
+~/.EasyOCR/
+
+# ---- Runtime data & artifacts ----
+data/
+test_download/
+*.log
+
+# ---- Legacy backups ----
+*.backup
+processor_old.py.backup
+
+# ---- OS ----
+.DS_Store

@@ -1,0 +1,21 @@
+# Secrets: passed at runtime (docker-compose env_file), never baked into the image
+.env
+*.env
+.env.*
+!.env.example
+
+# Runtime data: mounted as a volume (videos, DB, data/.secret_key, logs)
+data/
+
+# Local environments and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+.git/
+.gitignore
+.DS_Store
+*.log
+*.backup

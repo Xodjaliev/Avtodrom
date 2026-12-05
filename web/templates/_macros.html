@@ -1,0 +1,28 @@
+{# Shared display helpers. Imported by partials that are also rendered
+   standalone (/jobs/partial, /jobs/{id}/status), so they must not rely on
+   anything from base.html. #}
+
+{% macro status_badge(status) -%}
+  {%- set labels = {
+    'created': 'Создана',
+    'parts': 'Из частей',
+    'assembling': 'Склейка',
+    'queued': 'В очереди',
+    'downloaded': 'Видео получено',
+    'processing': 'Обработка',
+    'completed': 'Готово',
+    'failed': 'Ошибка',
+    'pending': 'Ожидание',
+  } -%}
+  <span class="badge s-{{ status }}">{{ labels.get(status, status) }}</span>
+{%- endmacro %}
+
+{% macro parts_ru(n) -%}
+  {%- set n = n or 0 -%}
+  {{ n }} {% if n % 10 == 1 and n % 100 != 11 %}часть{% elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) %}части{% else %}частей{% endif %}
+{%- endmacro %}
+
+{% macro laps_ru(n) -%}
+  {%- set n = n or 0 -%}
+  {{ n }} {% if n % 10 == 1 and n % 100 != 11 %}круг{% elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) %}круга{% else %}кругов{% endif %}
+{%- endmacro %}

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#f5f5f7">
+    <title>Вход · Avtodrom Smart</title>
+    <link rel="icon" href="/static/logo.png">
+    <link rel="stylesheet" href="/static/style.css?v={{ asset_v }}">
+</head>
+<body>
+    <div class="auth-wrap">
+        <section class="card auth-card">
+            <img class="auth-logo" src="/static/logo.png" alt="Avtodrom Smart">
+            <h1 class="auth-title">Avtodrom Smart</h1>
+            <p class="auth-sub">Вход в систему подсчёта кругов</p>
+            {% if error %}<div class="errbox" role="alert">{{ error }}</div>{% endif %}
+            <form method="post" action="/login">
+                <input type="hidden" name="next" value="{{ next }}">
+                <label>Логин</label>
+                <input type="text" name="username" value="admin" autocomplete="username"
+                       autocapitalize="none" autocorrect="off" spellcheck="false">
+                <label>Пароль</label>
+                <div class="pw-wrap">
+                    <input type="password" name="password" id="pw" required autocomplete="current-password" autofocus>
+                    <button type="button" class="pw-toggle" id="pw-toggle" aria-pressed="false">Показать</button>
+                </div>
+                <div class="capslock" id="capslock" role="status" aria-live="polite">Включён Caps Lock</div>
+                <label class="inline auth-remember">
+                    <input type="checkbox" name="remember" value="on"> Запомнить это устройство
+                </label>
+                <button type="submit" class="btn primary block">Войти</button>
+            </form>
+        </section>
+    </div>
+    <script>
+    (function () {
+        var pw = document.getElementById('pw'),
+            t = document.getElementById('pw-toggle'),
+            cl = document.getElementById('capslock');
+        if (t && pw) t.addEventListener('click', function () {
+            var show = pw.type === 'password';
+            pw.type = show ? 'text' : 'password';
+            t.textContent = show ? 'Скрыть' : 'Показать';
+            t.setAttribute('aria-pressed', show ? 'true' : 'false');
+            pw.focus();
+        });
+        function caps(e){ if (pw && cl && e.getModifierState) cl.classList.toggle('show', e.getModifierState('CapsLock')); }
+        if (pw) { pw.addEventListener('keyup', caps); pw.addEventListener('keydown', caps); }
+    })();
+    </script>
+</body>
+</html>

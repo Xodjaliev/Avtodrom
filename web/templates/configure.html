@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% from "_macros.html" import laps_ru %}
+{% block title %}Линии старт/финиш · {{ job.job_id }} · Avtodrom Smart{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="row-between">
+    <h1>Линии старта и финиша</h1>
+    <span class="chip"><code>{{ job.job_id }}</code></span>
+  </div>
+  <p class="sub">
+    <span class="legend"><span class="leg leg-start">старт</span><span class="leg leg-finish">финиш</span></span>
+  </p>
+
+  {% if have_frame %}
+  {% if job.status == 'completed' %}
+  <div class="notice notice-info">
+    <b>Эта задача уже обработана{% if job.total_laps %}: {{ laps_ru(job.total_laps) }}{% endif %}.</b>
+    {% if prev_lines %}Линии прошлого запуска подставлены на кадр — их можно оставить или перерисовать.{% else %}Отметьте линии заново.{% endif %}
+    Направление пересечения выставлено по новому правилу («любое»). Повторный запуск заменит прежние результаты новыми — если хотите сравнить, сначала скачайте CSV старого отчёта.
+    {% if not video_available %}<br><b class="err">Исходное видео этой задачи на диске не найдено — пересчёт завершится ошибкой.</b>{% endif %}
+  </div>
+  {% endif %}
+  <ol class="steps">
+    <li>Кликните две точки на кадре — получится зелёная линия старта.</li>
+    <li>Переключитесь на «Финиш» и кликните ещё две точки — красная линия финиша.</li>
+    <li>Проверьте направление пересечения и нажмите «Запустить обработку».</li>
+  </ol>
+
+  <form action="/jobs/{{ job.job_id }}/start" method="post" id="line-form"{% if prev_lines %} data-prev-lines='{{ prev_lines | tojson }}'{% endif %}>
+    <div class="line-controls">
+      <div class="line-switch" role="radiogroup" aria-label="Какую линию рисовать">
+        <label><input type="radio" name="which" value="start" checked><span class="seg"><i class="dot dot-start"></i>Старт</span></label>
+        <label><input type="radio" name="which" value="finish"><span class="seg"><i class="dot dot-finish"></i>Финиш</span></label>
+      </div>
+      <button type="button" class="btn small" id="reset-line">Сбросить выбранную линию</button>
+      <span id="line-readout" class="chip small" aria-live="polite">Шаг 1 из 2: отметьте линию старта</span>
+    </div>
+
+    <div class="frame-wrap">
+      <img id="frame" src="/frame/{{ job.job_id }}.jpg" alt="кадр">
+      <canvas id="overlay"></canvas>
+      <div class="frame-hint" id="frame-hint">Кликните две точки, чтобы провести линию старта</div>
+    </div>
+    <p class="hint">Повторный клик по кадру рисует выбранную линию заново.</p>
+
+    <fieldset class="card-inset">
+      <legend class="inset-title">Направление пересечения</legend>
+      <div class="line-controls" style="margin-top:0">
+        <label class="inline">Линия старта:
+          <select name="sdir" id="sdir">
+            <option value="0" {% if default_direction == 0 %}selected{% endif %}>Любое (авто)</option>
+            <option value="1" {% if default_direction == 1 %}selected{% endif %}>Только +1</option>
+            <option value="-1" {% if default_direction == -1 %}selected{% endif %}>Только −1</option>
+          </select>
+        </label>
+        <label class="inline">Линия финиша:
+          <select name="fdir" id="fdir">
+            <option value="0" {% if default_direction == 0 %}selected{% endif %}>Любое (авто)</option>
+            <option value="1" {% if default_direction == 1 %}selected{% endif %}>Только +1</option>
+            <option value="-1" {% if default_direction == -1 %}selected{% endif %}>Только −1</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">«Любое» засчитывает проезд в обе стороны — круг всё равно фиксируется только в порядке старт → финиш, поэтому для обычной односторонней трассы это самый надёжный вариант. Ограничивайте направление, только если машины действительно пересекают линию и в обратную сторону (например, разворачиваются на ней).</p>
+      <p class="caption">Секундомер запускается, когда машина пересекает линию старта, и круг фиксируется на линии финиша.</p>
+    </fieldset>
+
+    {% for f in ["sx1","sy1","sx2","sy2","fx1","fy1","fx2","fy2"] %}
+      <input type="hidden" name="{{ f }}" id="{{ f }}">
+    {% endfor %}
+
+    <button type="submit" class="btn primary block" id="start-btn" disabled>Запустить обработку</button>
+    <p class="hint" id="start-hint" aria-live="polite">Кнопка станет активной, когда будут заданы обе линии. Обработка идёт в фоне — за прогрессом можно следить на странице задачи.</p>
+  </form>
+  {% else %}
+  <div class="notice notice-warn">
+    <b>Кадр из видео извлечь не удалось.</b>
+    Обработка запустится с линиями по умолчанию: старт (100, 300)–(1200, 300), финиш (100, 500)–(1200, 500).
+    Если результат окажется неверным, загрузите видео заново.
+  </div>
+  <form action="/jobs/{{ job.job_id }}/start" method="post">
+    <input type="hidden" name="sx1" value="100"><input type="hidden" name="sy1" value="300">
+    <input type="hidden" name="sx2" value="1200"><input type="hidden" name="sy2" value="300">
+    <input type="hidden" name="sdir" value="{{ default_direction }}">
+    <input type="hidden" name="fx1" value="100"><input type="hidden" name="fy1" value="500">
+    <input type="hidden" name="fx2" value="1200"><input type="hidden" name="fy2" value="500">
+    <input type="hidden" name="fdir" value="{{ default_direction }}">
+    <button type="submit" class="btn primary block">Запустить обработку</button>
+    <a class="btn block" href="/">К списку задач</a>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}
+{% block scripts %}
+<script>window.initLineEditor && window.initLineEditor();</script>
+{% endblock %}

@@ -1,0 +1,90 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: lapuser
+      POSTGRES_PASSWORD: lapsecret
+      POSTGRES_DB: lapdb
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    # Reachable from this machine only (run_web.sh / run_worker.sh use
+    # localhost); never publish the database to the network.
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lapuser -d lapdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7
+    # Local only: anyone who can write to this Redis can enqueue arbitrary
+    # functions for the RQ worker to run.
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Lightweight, always-on web UI (upload, line drawing, dashboard, reports).
+  web:
+    build: .
+    command: uvicorn web.app:app --host 0.0.0.0 --port 8000
+    # All settings (AUTH_*, OCR, tracking...) come from .env; the entries
+    # below override only what must differ inside the containers.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - DATABASE_URL=postgresql://lapuser:lapsecret@db:5432/lapdb
+      - REDIS_URL=redis://redis:6379/0
+      - RQ_QUEUE_NAME=avtodrom
+      - DATA_DIR=/app/data
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Heavy worker (YOLO + tracking + OCR). Put this on a GPU host; scale to taste.
+  worker:
+    build: .
+    command: rq worker avtodrom --url redis://redis:6379/0
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - DATABASE_URL=postgresql://lapuser:lapsecret@db:5432/lapdb
+      - REDIS_URL=redis://redis:6379/0
+      - RQ_QUEUE_NAME=avtodrom
+      - DATA_DIR=/app/data
+      - DEVICE=auto
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    # Uncomment on a machine with an NVIDIA GPU + nvidia-container-toolkit:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+volumes:
+  db_data:

@@ -1,0 +1,1055 @@
+"""
+Video Processing Pipeline for AvtoDrom Lap Counter - Version 3.
+
+What changed vs v2 (and why)
+----------------------------
+1. LAP COUNTING is now geometric (sign-change of the line equation between the
+   previous and current centroid). A car that jumps fully across the line in a
+   single frame - common at 5 fps on a fast track - is now counted. The old v2
+   state machine required N consecutive frames *after* the line and silently
+   missed those cars.
+
+2. PLATE RECOGNITION is now multi-frame + voting. Instead of one noisy read at
+   the crossing frame, every track is read repeatedly while it is on camera and
+   the readings are voted into a consensus plate (see utils/plate_ocr.py). After
+   the whole video is processed, every lap of a track is reconciled to that
+   track's final consensus plate, so the report is keyed by the real plate.
+
+3. The report is per-car: PLATE -> number of laps (built from the DB after
+   reconciliation).
+
+Public API kept stable for worker.py and tests:
+    detect_and_track_with_yolo, stream_video_frames, centroid, iou,
+    line_side, line_crossed, LapCounter, read_plate, overlay_text,
+    create_evidence_image, process_video.
+"""
+import cv2
+import json
+import numpy as np
+from ultralytics import YOLO
+from pathlib import Path
+from typing import List, Dict, Tuple, Optional, Callable, Any, Generator
+import logging
+import time
+
+from config import (
+    DATA_DIR, EVIDENCE_DIR, LAP_LINE, MIN_LAP_TIME, MIN_TRACK_FRAMES,
+    MIN_PLATE_CONFIDENCE, YOLO_MODEL, DETECTION_CONFIDENCE,
+    VEHICLE_CLASSES, FPS_FOR_PROCESSING, CROSSING_DIRECTION,
+    PLATE_READ_EVERY_N_FRAMES, PLATE_MIN_BBOX_HEIGHT,
+    PLATE_MAX_SAMPLES_PER_TRACK,
+    DEVICE, YOLO_IMGSZ, YOLO_HALF, PROGRESS_UPDATE_INTERVAL,
+    TIMESTAMP_OCR_ENABLED, TIMESTAMP_OCR_REGION, TIMESTAMP_DATE_ORDER,
+    TIMESTAMP_REFRESH_SEC,
+    LINE_DEBOUNCE_SECONDS, MAX_LAP_TIME_SECONDS, DEBUG_VIDEO, DEBUG_VIDEO_DIR,
+    MAX_STALE_FRAMES,
+    LINE_ANCHOR, TRACK_REASSOC_SECONDS, TRACK_REASSOC_RADIUS,
+    TRACK_REASSOC_RADIUS_PER_SEC, LINE_SEGMENT_MARGIN, MAX_ANCHOR_SPEED_PX_S,
+    IDENTITY_MERGE_ENABLED,
+    TRACKER_TYPE, TRACKER_REID, TRACK_CONF, TRACK_NEW_THRESH, TRACK_BUFFER_SEC,
+    TRACK_MATCH_THRESH, AGNOSTIC_NMS,
+    CAR_NUMBER_ENABLED, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF,
+    CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES,
+)
+from db import upsert_car, record_lap, update_track_plate, get_car_lap_summary, utcnow
+from utils.plate_ocr import get_recognizer, PlateVoter, CarNumberVoter
+from utils.device import resolve_device
+from utils.timestamp_ocr import ClockEstimator
+# Lap geometry + counters live in a torch-free module so they can be unit-tested.
+from lap_logic import (
+    centroid, anchor_point, iou, line_side, line_crossed, LapCounter,
+    StartFinishCounter, CarState, format_timestamp_hms, format_clock,
+    format_duration,
+)
+from identity import TrackStitcher, merge_identities
+
+# Lazy model loading
+_model = None
+
+
+def get_model() -> YOLO:
+    """Get or initialize YOLO model with tracking enabled."""
+    global _model
+    if _model is None:
+        _model = YOLO(YOLO_MODEL)
+    return _model
+
+
+def get_device() -> str:
+    """Resolve the compute device once (auto -> cuda/mps/cpu)."""
+    return resolve_device(DEVICE)
+
+
+# ============ Video Streaming ============
+
+def stream_video_frames(
+    video_path: str,
+    target_fps: float = None,
+    logger: Optional[logging.Logger] = None
+) -> Generator[Dict[str, Any], None, None]:
+    """
+    Stream frames from video without saving to disk.
+
+    Memory-efficient generator that yields one frame at a time, so multi-hour
+    CCTV recordings process in constant memory. Timestamps come from the
+    container PTS (CAP_PROP_POS_MSEC) for accurate lap times.
+
+    Yields dicts with: frame (BGR), frame_idx, timestamp_sec, original_frame_idx.
+    """
+    if logger is None:
+        logger = logging.getLogger(__name__)
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise ValueError(f"Cannot open video: {video_path}")
+
+    video_fps = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    logger.info(f"Video: {video_fps:.2f} fps, {total_frames} frames")
+
+    # Frame interval for downsampling to target_fps.
+    frame_interval = 1
+    if target_fps and video_fps and target_fps < video_fps:
+        frame_interval = max(1, int(round(video_fps / target_fps)))
+        logger.info(f"Processing every {frame_interval} frames (~{target_fps} fps)")
+
+    # Expected number of frames we will actually process (for progress %).
+    expected_total = (total_frames // frame_interval) if total_frames > 0 else 0
+
+    frame_count = 0
+    processed_count = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            timestamp_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+            # Some CCTV streams report 0 PTS; fall back to frame math.
+            if timestamp_ms and timestamp_ms > 0:
+                timestamp_sec = timestamp_ms / 1000.0
+            elif video_fps and video_fps > 0:
+                timestamp_sec = frame_count / video_fps
+            else:
+                timestamp_sec = 0.0
+
+            if frame_count % frame_interval == 0:
+                yield {
+                    'frame': frame,
+                    'frame_idx': processed_count,
+                    'timestamp_sec': timestamp_sec,
+                    'original_frame_idx': frame_count,
+                    'expected_total': expected_total,
+                }
+                processed_count += 1
+                if processed_count % 500 == 0:
+                    progress = (frame_count / total_frames * 100) if total_frames > 0 else 0
+                    logger.info(f"Progress: {frame_count}/{total_frames} frames ({progress:.1f}%)")
+
+            frame_count += 1
+    finally:
+        cap.release()
+        logger.info(f"Stream complete: {processed_count} frames processed")
+
+
+# ============ Detection & Tracking ============
+
+def build_tracker_config(out_dir: Optional[Path] = None) -> str:
+    """
+    Write the tuned ultralytics tracker YAML for this run and return its path.
+
+    Why a generated file: track_buffer is in FRAMES and the tracker assumes
+    30 fps, so the seconds we actually want (TRACK_BUFFER_SEC) depend on our
+    sampling rate. The other values encode the accuracy fixes:
+      - track_low_thresh = TRACK_CONF: boxes down to 0.1 keep tracks alive
+        through blur / partial occlusion (ByteTrack's second stage);
+      - new_track_thresh = TRACK_NEW_THRESH: junk never STARTS a track;
+      - gmc_method none: the CCTV camera is static; motion compensation off.
+    """
+    ttype = TRACKER_TYPE if TRACKER_TYPE in ("bytetrack", "botsort") else "bytetrack"
+    frames = max(10, int(round(TRACK_BUFFER_SEC * max(1, FPS_FOR_PROCESSING))))
+    reid = bool(TRACKER_REID and ttype == "botsort")
+    lines = [
+        f"tracker_type: {ttype}",
+        "track_high_thresh: 0.25",
+        f"track_low_thresh: {TRACK_CONF}",
+        f"new_track_thresh: {TRACK_NEW_THRESH}",
+        f"track_buffer: {frames}",
+        f"match_thresh: {TRACK_MATCH_THRESH}",
+        "fuse_score: true",
+        "gmc_method: none",
+        "proximity_thresh: 0.5",
+        "appearance_thresh: 0.8",
+        f"with_reid: {'true' if reid else 'false'}",
+        "model: auto",
+    ]
+    out_dir = Path(out_dir) if out_dir is not None else Path(DATA_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"tracker_{ttype}.yaml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def detect_and_track_with_yolo(
+    frame: np.ndarray,
+    model: YOLO,
+    device: str = "cpu",
+    imgsz: int = 640,
+    half: bool = False,
+    tracker: str = "bytetrack.yaml",
+    conf: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Detect and track vehicles using YOLO's built-in ByteTrack / BoT-SORT.
+
+    Returns a list of detections, each with bbox [x1,y1,x2,y2], confidence,
+    class_id and a stable track_id. `conf` is the threshold of boxes handed to
+    the tracker (keep it LOW - see build_tracker_config); callers decide which
+    tracks are confident enough to count.
+    """
+    results = model.track(
+        frame,
+        persist=True,
+        tracker=tracker,
+        conf=DETECTION_CONFIDENCE if conf is None else conf,
+        classes=VEHICLE_CLASSES,
+        agnostic_nms=AGNOSTIC_NMS,
+        verbose=False,
+        imgsz=imgsz,
+        device=device,
+        half=half and str(device).startswith("cuda"),
+    )
+
+    detections = []
+    for r in results:
+        if r.boxes is None or r.boxes.id is None:
+            continue
+        boxes = r.boxes.xyxy.cpu().numpy()
+        confidences = r.boxes.conf.cpu().numpy()
+        class_ids = r.boxes.cls.cpu().numpy()
+        track_ids = r.boxes.id.cpu().numpy()
+        for i in range(len(boxes)):
+            detections.append({
+                'bbox': boxes[i].tolist(),
+                'confidence': float(confidences[i]),
+                'class_id': int(class_ids[i]),
+                'track_id': int(track_ids[i])
+            })
+    return detections
+
+
+def reset_yolo_trackers(model: YOLO) -> None:
+    """Best-effort reset of Ultralytics trackers at a missing-video boundary."""
+    predictor = getattr(model, "predictor", None)
+    for tracker in getattr(predictor, "trackers", None) or []:
+        reset = getattr(tracker, "reset", None)
+        if callable(reset):
+            reset()
+
+
+# ============ License Plate Recognition ============
+
+def read_plate(crop: np.ndarray) -> Tuple[str, float]:
+    """
+    Read a license plate from a vehicle crop.
+
+    Thin wrapper over the shared PlateRecognizer (EasyOCR/Tesseract/none) so the
+    historical processor.read_plate(crop) -> (text, confidence) API still works.
+    Returns ("UNKNOWN", conf) when nothing plate-like is found.
+    """
+    recognizer = get_recognizer()
+    text, conf = recognizer.read(crop)
+    if text == "UNKNOWN" or conf < MIN_PLATE_CONFIDENCE:
+        return "UNKNOWN", conf
+    return text, conf
+
+
+# ============ Image Overlay & Evidence ============
+
+def overlay_text(
+    img: np.ndarray,
+    time_str: str,
+    plate_str: str,
+    track_id: Optional[int] = None,
+    lap_number: Optional[int] = None,
+) -> np.ndarray:
+    """
+    Overlay lap info on an image. track_id / lap_number are optional so the
+    same helper serves both quick screenshots and full evidence frames.
+    """
+    result = img.copy()
+    h, w = result.shape[:2]
+    if w < 640:
+        scale = 640 / w
+        result = cv2.resize(result, (640, int(h * scale)))
+        h, w = result.shape[:2]
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 1.0
+    thickness = 2
+    padding = 10
+
+    lines = [f"TIME: {time_str}"]
+    if track_id is not None:
+        lines.append(f"TRACK: {track_id}")
+    if lap_number is not None:
+        lines.append(f"LAP: {lap_number}")
+    lines.append(f"PLATE: {plate_str}")
+
+    y_offset = padding
+    for line in lines:
+        (tw, th), _ = cv2.getTextSize(line, font, font_scale, thickness)
+        cv2.rectangle(
+            result, (0, y_offset), (tw + padding * 2, y_offset + th + padding),
+            (0, 0, 0), -1
+        )
+        cv2.putText(
+            result, line, (padding, y_offset + th), font, font_scale,
+            (255, 255, 255), thickness
+        )
+        y_offset += th + padding * 2
+
+    return result
+
+
+def create_evidence_image(
+    frame: np.ndarray,
+    bbox: List[float],
+    time_str: str,
+    plate_str: str,
+    track_id: Optional[int] = None,
+    lap_number: Optional[int] = None,
+    padding: int = 50
+) -> np.ndarray:
+    """Crop the vehicle (with padding) and overlay lap info."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = map(int, bbox)
+    x1 = max(0, x1 - padding)
+    y1 = max(0, y1 - padding)
+    x2 = min(w, x2 + padding)
+    y2 = min(h, y2 + padding)
+
+    crop = frame[y1:y2, x1:x2]
+    crop_h, crop_w = crop.shape[:2]
+    if crop_w < 640:
+        scale = 640 / max(1, crop_w)
+        crop = cv2.resize(crop, (640, int(crop_h * scale)))
+
+    return overlay_text(crop, time_str, plate_str, track_id, lap_number)
+
+
+# ============ Plate sampling helper ============
+
+def _maybe_sample_plate(
+    recognizer,
+    voter: PlateVoter,
+    number_voter: CarNumberVoter,
+    frame: np.ndarray,
+    det: Dict[str, Any],
+    track_meta: Dict[str, Any],
+    frame_count: int,
+) -> None:
+    """
+    Throttled per-track identity read feeding the voters.
+
+    Reads the license plate AND (for the school fleet) the big body digit.
+    Only reads every PLATE_READ_EVERY_N_FRAMES frames, skips tiny boxes and
+    caps total samples per track to bound work on long videos.
+    """
+    if not recognizer.available:
+        return
+    if track_meta['plate_samples'] >= PLATE_MAX_SAMPLES_PER_TRACK:
+        return
+
+    bbox = det['bbox']
+    x1, y1, x2, y2 = map(int, bbox)
+    box_h = y2 - y1
+    if box_h < PLATE_MIN_BBOX_HEIGHT:
+        return
+
+    # Adaptive cadence: when the car is close (large box = readable plate),
+    # sample every frame; when it's far, keep the cheaper N-frame cadence.
+    every = 1 if box_h >= 2 * PLATE_MIN_BBOX_HEIGHT else PLATE_READ_EVERY_N_FRAMES
+    if frame_count % every != 0:
+        return
+
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    crop = frame[y1:y2, x1:x2]
+
+    track_id = det['track_id']
+    quality = min(2.0, max(0.5, box_h / (2.0 * PLATE_MIN_BBOX_HEIGHT)))
+
+    # Body number (school car): digits-only scan. Two caps bound the cost:
+    # successful reads (school car confirmed) and total attempts (a regular
+    # car has no big digit - stop rescanning it after a dozen misses).
+    attempts = track_meta.setdefault('num_attempts', 0)
+    if (
+        CAR_NUMBER_ENABLED
+        and number_voter.votes_total(track_id) < CAR_NUMBER_MAX_SAMPLES
+        and attempts < 3 * CAR_NUMBER_MAX_SAMPLES
+    ):
+        track_meta['num_attempts'] = attempts + 1
+        num, nconf = recognizer.read_car_number(
+            crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF
+        )
+        if num:
+            number_voter.add(track_id, num, nconf, quality=quality)
+
+    text, conf = recognizer.read(crop)
+    if text != "UNKNOWN":
+        # Weight the vote by view quality: close-up reads count for more.
+        voter.add(track_id, text, conf, quality=quality)
+        track_meta['plate_samples'] += 1
+
+
+def _track_identity(
+    track_id: int,
+    voter: PlateVoter,
+    number_voter: CarNumberVoter,
+) -> Tuple[Optional[str], float, str]:
+    """
+    Final identity of a track: ("№<digit>", conf, "number") for a school car,
+    (plate, conf, "plate") for everyone else, (None, 0, "none") if unknown.
+    School cars are identified by the painted digit ONLY - their plate is
+    intentionally ignored, per track rules.
+    """
+    if CAR_NUMBER_ENABLED:
+        num, nconf, nvotes = number_voter.consensus(track_id)
+        if num is not None and nvotes >= CAR_NUMBER_MIN_VOTES and nconf >= CAR_NUMBER_MIN_CONF:
+            return f"№{num}", nconf, "number"
+    plate, pconf, pvotes = voter.consensus(track_id)
+    if plate != "UNKNOWN" and pvotes >= 1:
+        return plate, pconf, "plate"
+    return None, 0.0, "none"
+
+
+def _lap_flags(meta: Dict[str, Any], ev: Dict[str, Any], det_conf: float) -> List[str]:
+    """Quality flags for one lap, so the report can mark laps worth a look."""
+    flags: List[str] = []
+    start_sec, finish_sec = ev.get('start_sec'), ev.get('finish_sec')
+    lo = start_sec if start_sec is not None else finish_sec
+    if lo is not None and finish_sec is not None and any(
+        lo - 1.0 <= t <= finish_sec for t in meta.get('stitches', [])
+    ):
+        flags.append('stitched')
+    if ev.get('near_end'):
+        flags.append('near_end')
+    if det_conf < DETECTION_CONFIDENCE:
+        flags.append('low_conf')
+    return flags
+
+
+def draw_debug_overlay(frame, detections, counter, voter, start_line, finish_line, clock_str):
+    """Annotate a frame for DEBUG_VIDEO: lines, per-car box/state/lap, CCTV time."""
+    img = frame
+    # Control lines.
+    if start_line is not None:
+        cv2.line(img, tuple(map(int, start_line[0])), tuple(map(int, start_line[1])), (0, 200, 0), 3)
+        cv2.putText(img, "START", tuple(map(int, start_line[0])), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 0), 2)
+    if finish_line is not None:
+        cv2.line(img, tuple(map(int, finish_line[0])), tuple(map(int, finish_line[1])), (0, 0, 230), 3)
+        cv2.putText(img, "FINISH", tuple(map(int, finish_line[0])), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 230), 2)
+    # CCTV time.
+    if clock_str:
+        cv2.putText(img, clock_str, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+    # Per-car boxes + state (canonical id when the stitcher assigned one).
+    for det in detections:
+        tid = det.get('cid', det['track_id'])
+        x1, y1, x2, y2 = map(int, det['bbox'])
+        cv2.rectangle(img, (x1, y1), (x2, y2), (255, 180, 0), 2)
+        st = counter.track_states.get(tid) if hasattr(counter, "track_states") else None
+        plate, _, _ = voter.consensus(tid)
+        state = ""
+        laps = 0
+        if st:
+            state = st.get('state')
+            state = state.name if hasattr(state, "name") else str(state)
+            laps = st.get('laps', 0)
+        lines = [f"Track: {tid}", f"Plate: {plate}", f"State: {state}", f"Lap: {laps}"]
+        yy = max(0, y1 - 4)
+        for i, ln in enumerate(reversed(lines)):
+            cv2.putText(img, ln, (x1, yy - i * 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+    return img
+
+
+# ============ Main Processing Function ============
+
+def process_video(
+    video_path: str,
+    job_id: str,
+    notify_callback: Optional[Callable[[Dict], None]] = None,
+    logger: Optional[logging.Logger] = None,
+    progress_callback: Optional[Callable[[Dict], None]] = None,
+    start_line: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+    start_direction: Optional[int] = None,
+    finish_line: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+    finish_direction: Optional[int] = None,
+    discontinuities: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """
+    Process a video to detect and count laps - streaming, constant memory.
+
+    Two-line mode (start + finish): a lap starts when a car crosses the START
+    line and completes when it crosses the FINISH line; lap duration = finish -
+    start. If finish_line is not given, falls back to single-line mode (one lap
+    per crossing of start_line / LAP_LINE).
+
+    Real wall-clock times (e.g. 12:30) are read from the video's burned-in
+    timestamp via OCR; if unreadable, times fall back to video offsets.
+
+    Args:
+        progress_callback: optional, called periodically with
+            {frames_done, frames_total, percent, laps, tracks}.
+        discontinuities: compact-output offsets where source footage had a
+            confirmed gap/unknown join. Tracking and unfinished laps are reset
+            there so no lap can bridge missing video.
+
+    Returns a dict:
+        status, total_tracks, total_laps, laps (list),
+        cars (list of {plate, laps, confidence, best_lap_time, evidence_path}).
+    """
+    if logger is None:
+        logger = logging.getLogger(f"processor.{job_id}")
+
+    video_path = Path(video_path)
+    device = get_device()
+    logger.info(f"Starting STREAMING video processing: {video_path}")
+    logger.info(f"Model: {YOLO_MODEL}, FPS: {FPS_FOR_PROCESSING}, device: {device}, imgsz: {YOLO_IMGSZ}")
+
+    model = get_model()
+    # The model is cached per process. Under rq SimpleWorker (run_worker.sh,
+    # Windows) one process runs job after job, and model.track(persist=True)
+    # would carry the previous video's tracks into this one.
+    reset_yolo_trackers(model)
+    tracker_cfg = build_tracker_config()
+    logger.info(
+        f"YOLO model loaded; tracker {TRACKER_TYPE} (cfg {tracker_cfg}), "
+        f"track conf {TRACK_CONF}, new-track {TRACK_NEW_THRESH}, buffer {TRACK_BUFFER_SEC}s, "
+        f"agnostic NMS {AGNOSTIC_NMS}, count conf >= {DETECTION_CONFIDENCE}"
+    )
+
+    recognizer = get_recognizer()
+    logger.info(f"Plate OCR backend: {recognizer.engine if recognizer.available else 'disabled'}")
+
+    # Progress throttling
+    last_progress_t = 0.0
+
+    def _report_progress(frames_done: int, frames_total: int, laps: int, tracks: int, force: bool = False):
+        nonlocal last_progress_t
+        if progress_callback is None:
+            return
+        now = time.time()
+        if not force and (now - last_progress_t) < PROGRESS_UPDATE_INTERVAL:
+            return
+        last_progress_t = now
+        percent = (frames_done / frames_total * 100.0) if frames_total > 0 else 0.0
+        try:
+            progress_callback({
+                'frames_done': frames_done,
+                'frames_total': frames_total,
+                'percent': round(percent, 1),
+                'laps': laps,
+                'tracks': tracks,
+            })
+        except Exception as e:
+            logger.debug(f"progress_callback error: {e}")
+
+    s_line = start_line if start_line is not None else LAP_LINE
+    s_dir = start_direction if start_direction is not None else CROSSING_DIRECTION
+    two_line = finish_line is not None
+    if two_line:
+        f_dir = finish_direction if finish_direction is not None else CROSSING_DIRECTION
+        logger.info(f"START line: {s_line} dir {s_dir} | FINISH line: {finish_line} dir {f_dir}")
+        counter = StartFinishCounter(
+            start_line=s_line, start_direction=s_dir,
+            finish_line=finish_line, finish_direction=f_dir,
+            min_lap_time=MIN_LAP_TIME, min_track_frames=MIN_TRACK_FRAMES,
+            line_debounce_seconds=LINE_DEBOUNCE_SECONDS,
+            max_lap_time_seconds=MAX_LAP_TIME_SECONDS,
+            logger=logger,
+            anchor=LINE_ANCHOR,
+            segment_margin=LINE_SEGMENT_MARGIN if LINE_SEGMENT_MARGIN >= 0 else None,
+            max_anchor_speed=MAX_ANCHOR_SPEED_PX_S if MAX_ANCHOR_SPEED_PX_S > 0 else None,
+            interpolate_times=True,
+        )
+        logger.info(
+            "Crossing rules: %s, directions start=%s finish=%s, max speed %.0f px/s",
+            (f"drawn segment +{LINE_SEGMENT_MARGIN:.0%}" if LINE_SEGMENT_MARGIN >= 0 else "infinite line"),
+            "any" if s_dir == 0 else s_dir, "any" if f_dir == 0 else f_dir, MAX_ANCHOR_SPEED_PX_S,
+        )
+    else:
+        logger.info(f"Single control line: {s_line} dir {s_dir}")
+        counter = LapCounter(
+            line=s_line, direction=s_dir,
+            min_lap_time=MIN_LAP_TIME, min_track_frames=MIN_TRACK_FRAMES,
+            anchor=LINE_ANCHOR,
+        )
+
+    # Clock estimator: read the burned-in CCTV timestamp -> real datetime.
+    clock = ClockEstimator(
+        recognizer=recognizer,
+        region_frac=TIMESTAMP_OCR_REGION,
+        date_order=TIMESTAMP_DATE_ORDER,
+        refresh_sec=TIMESTAMP_REFRESH_SEC,
+        enabled=TIMESTAMP_OCR_ENABLED,
+    )
+
+    voter = PlateVoter()
+    number_voter = CarNumberVoter()
+
+    # Raw tracker ids -> canonical car ids (survive tracker id switches).
+    stitcher = TrackStitcher(
+        max_gap_sec=TRACK_REASSOC_SECONDS,
+        base_radius=TRACK_REASSOC_RADIUS,
+        radius_per_sec=TRACK_REASSOC_RADIUS_PER_SEC,
+        anchor=LINE_ANCHOR,
+    )
+
+    # canonical track id -> per-track metadata
+    track_data: Dict[int, Dict[str, Any]] = {}
+    # track_id -> list of (lap_id, track_uuid) recorded for that track
+    track_laps: Dict[int, List[Tuple[int, str]]] = {}
+    lap_records: List[Dict] = []
+
+    # For the final progress tick (survives an empty video).
+    processed_frames = 0
+    expected_total_final = 0
+    last_ts = 0.0
+
+    # DEBUG_VIDEO writer (lazy-created on first frame) + track-loss bookkeeping.
+    debug_writer = None
+    debug_path = None
+    lost_logged = set()
+    pending_discontinuities = sorted({
+        float(x) for x in (discontinuities or []) if x is not None and float(x) > 0
+    })
+    next_discontinuity = 0
+    segment_id = 0
+
+    logger.info("Processing frames from video stream...")
+    try:
+        for frame_info in stream_video_frames(
+            str(video_path), target_fps=FPS_FOR_PROCESSING, logger=logger
+        ):
+            frame = frame_info['frame']
+            frame_idx = frame_info['frame_idx']
+            timestamp_sec = frame_info['timestamp_sec']
+            expected_total = frame_info.get('expected_total', 0)
+            processed_frames = frame_idx + 1
+            expected_total_final = expected_total
+            last_ts = timestamp_sec
+
+            # The assembled file is compact: an hour of missing CCTV footage
+            # becomes an immediate frame cut. Reset state exactly at that cut.
+            while (
+                next_discontinuity < len(pending_discontinuities)
+                and timestamp_sec >= pending_discontinuities[next_discontinuity]
+            ):
+                boundary = pending_discontinuities[next_discontinuity]
+                next_discontinuity += 1
+                segment_id += 1
+                reset_yolo_trackers(model)
+                stitcher.forget_all()
+                if hasattr(counter, "track_states"):
+                    counter.track_states.clear()
+                for old_meta in track_data.values():
+                    old_meta["reassigned_to"] = "discontinuity"
+                lost_logged.update(track_data.keys())
+                clock.reset()
+                logger.warning(
+                    "Reset tracking/lap state at assembled-video discontinuity %.3fs",
+                    boundary,
+                )
+
+            # Read / re-anchor the burned-in CCTV clock, then map this frame.
+            clock.maybe_refresh(frame, timestamp_sec)
+            clock_dt = clock.clock_at(timestamp_sec)
+
+            # Reset cars that started a lap but vanished / never finished in time.
+            if two_line:
+                counter.sweep_timeouts(timestamp_sec)
+
+            detections = detect_and_track_with_yolo(
+                frame, model, device=device, imgsz=YOLO_IMGSZ, half=YOLO_HALF,
+                tracker=tracker_cfg, conf=TRACK_CONF,
+            )
+            if segment_id:
+                namespace = segment_id * 1_000_000
+                for det in detections:
+                    det['track_id'] = int(det['track_id']) + namespace
+
+            # Resolve raw tracker ids to canonical car ids BEFORE anything else,
+            # so a car that came back under a new id continues as itself.
+            resolved = stitcher.resolve_frame(
+                [(det['track_id'], det['bbox']) for det in detections], timestamp_sec
+            )
+            for det, (cid, from_raw) in zip(detections, resolved):
+                det['cid'] = cid
+                det['stitched_from'] = from_raw
+
+            # Track-loss logging: a track not seen for > MAX_STALE_FRAMES.
+            seen_now = {d['cid'] for d in detections}
+            for tid, m in track_data.items():
+                if tid in seen_now or tid in lost_logged:
+                    continue
+                if frame_idx - m.get('last_seen_frame', frame_idx) > MAX_STALE_FRAMES:
+                    logger.info(f"Track {tid} lost (not seen for >{MAX_STALE_FRAMES} frames)")
+                    lost_logged.add(tid)
+
+            for det in detections:
+                track_id = det['cid']
+                meta = track_data.get(track_id)
+                if meta is None:
+                    meta = {
+                        'first_seen_frame': frame_idx,
+                        'first_timestamp': timestamp_sec,
+                        'frame_count': 0,
+                        'bbox': det['bbox'],
+                        'last_timestamp': timestamp_sec,
+                        'last_seen_frame': frame_idx,
+                        'plate_samples': 0,
+                        'max_conf': 0.0,
+                        'stitches': [],
+                    }
+                    track_data[track_id] = meta
+                if det.get('stitched_from') is not None:
+                    gap = timestamp_sec - meta['last_timestamp']
+                    meta['stitches'].append(timestamp_sec)
+                    lost_logged.discard(track_id)
+                    logger.info(
+                        f"Track {track_id} continues under new tracker id {det['track_id']} "
+                        f"(was {det['stitched_from']}, gap {gap:.1f}s)"
+                    )
+                meta['frame_count'] += 1
+                meta['bbox'] = det['bbox']
+                meta['last_timestamp'] = timestamp_sec
+                meta['last_seen_frame'] = frame_idx
+                meta['max_conf'] = max(meta['max_conf'], det['confidence'])
+                # Low-score boxes keep the track alive, but only a track that was
+                # detected confidently at least once may produce laps.
+                eligible = meta['max_conf'] >= DETECTION_CONFIDENCE
+
+                # Sample plate + body number for the voters (throttled inside).
+                if eligible:
+                    det_for_ocr = dict(det, track_id=track_id)
+                    _maybe_sample_plate(
+                        recognizer, voter, number_voter, frame, det_for_ocr, meta, frame_idx
+                    )
+
+                # Lap check. Two-line mode returns a lap (with start/finish) on
+                # FINISH crossing; single-line returns a lap on each crossing.
+                if two_line:
+                    ev = counter.update(
+                        track_id, det['bbox'], timestamp_sec, clock_dt,
+                        meta['frame_count'], frame_idx=frame_info.get('original_frame_idx'),
+                        eligible=eligible,
+                    )
+                else:
+                    li = counter.update(
+                        track_id=track_id, bbox=det['bbox'],
+                        timestamp_sec=timestamp_sec,
+                        frame_count=meta['frame_count'] if eligible else -1,
+                    )
+                    ev = None
+                    if li:
+                        ev = {
+                            'track_id': track_id, 'lap_number': li['lap_number'],
+                            'start_sec': None, 'finish_sec': timestamp_sec,
+                            'start_clock': None, 'finish_clock': clock_dt,
+                            'duration_sec': None,
+                        }
+                if not ev:
+                    continue
+
+                lap_number = ev['lap_number']
+                start_sec = ev['start_sec']
+                finish_sec = ev['finish_sec']
+                start_clock = ev['start_clock']
+                finish_clock = ev['finish_clock']
+                duration_sec = ev['duration_sec']
+                time_hms = format_timestamp_hms(finish_sec)
+                start_clock_str = format_clock(start_clock)
+                finish_clock_str = format_clock(finish_clock)
+                logger.info(
+                    f"LAP: Track {track_id} #{lap_number} | start="
+                    f"{start_clock_str or (format_timestamp_hms(start_sec) if start_sec is not None else '-')}"
+                    f" finish={finish_clock_str or time_hms} dur={format_duration(duration_sec)}"
+                )
+
+                # Best plate label available *now* for the screenshot: prefer the
+                # voted consensus once we have a couple of samples, else a fresh
+                # direct read at the crossing frame.
+                bbox = det['bbox']
+                h, w = frame.shape[:2]
+                x1, y1, x2, y2 = map(int, bbox)
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(w, x2), min(h, y2)
+                vehicle_crop = frame[y1:y2, x1:x2]
+
+                direct_plate, direct_conf = recognizer.read(vehicle_crop)
+                if direct_plate != "UNKNOWN":
+                    voter.add(track_id, direct_plate, direct_conf)
+                if CAR_NUMBER_ENABLED:
+                    dnum, dnconf = recognizer.read_car_number(
+                        vehicle_crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF
+                    )
+                    if dnum:
+                        number_voter.add(track_id, dnum, dnconf)
+
+                # School car (body digit) wins over any plate reading.
+                ident, ident_conf, ident_src = _track_identity(track_id, voter, number_voter)
+                if ident_src == "number":
+                    plate_text, plate_confidence = ident, ident_conf
+                else:
+                    cons_plate, cons_conf, votes = voter.consensus(track_id)
+                    if votes >= 2 and cons_plate != "UNKNOWN":
+                        plate_text, plate_confidence = cons_plate, cons_conf
+                    elif direct_plate != "UNKNOWN":
+                        plate_text, plate_confidence = direct_plate, direct_conf
+                    else:
+                        plate_text, plate_confidence = cons_plate, cons_conf  # may be UNKNOWN
+
+                # Evidence screenshot at the crossing.
+                time_safe = time_hms.replace(':', '_').replace('.', '_')
+                evidence_name = f"{job_id}_track{track_id}_lap{lap_number}_{time_safe}.jpg"
+                evidence_path = str(Path(EVIDENCE_DIR) / evidence_name)
+                # cv2.putText is ASCII-only: "№1" would render as "?1".
+                overlay_label = plate_text.replace("№", "#") if plate_text else plate_text
+                evidence_img = create_evidence_image(
+                    frame, bbox, time_hms, overlay_label, track_id, lap_number
+                )
+                cv2.imwrite(evidence_path, evidence_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                logger.info(f"Saved evidence: {evidence_path}")
+
+                now = utcnow()
+                track_uuid = f"{job_id}_track{track_id}"
+                flags = _lap_flags(meta, ev, det['confidence'])
+                if flags:
+                    logger.info(f"Lap flags for track {track_id} #{lap_number}: {', '.join(flags)}")
+
+                # car_id is finalised during reconciliation; record what we know.
+                car_id = None
+                if plate_text != "UNKNOWN" and plate_confidence >= MIN_PLATE_CONFIDENCE:
+                    car_id = upsert_car(plate_text, first_seen=now, last_seen=now)
+
+                lap_id = record_lap(
+                    job_id=job_id,
+                    track_uuid=track_uuid,
+                    lap_number=lap_number,
+                    lap_time_seconds=finish_sec,
+                    lap_time_mmss=time_hms,
+                    timestamp_utc=now,
+                    plate_estimate=plate_text if plate_text != "UNKNOWN" else None,
+                    plate_confidence=plate_confidence,
+                    evidence_path=evidence_path,
+                    car_id=car_id,
+                    start_time_seconds=start_sec,
+                    finish_time_seconds=finish_sec,
+                    lap_duration_seconds=duration_sec,
+                    start_clock=start_clock,
+                    finish_clock=finish_clock,
+                    flags=json.dumps(flags) if flags else None,
+                )
+                track_laps.setdefault(track_id, []).append((lap_id, track_uuid))
+
+                lap_record = {
+                    'lap_id': lap_id,
+                    'track_id': track_id,
+                    'track_uuid': track_uuid,
+                    'lap_number': lap_number,
+                    'lap_time_seconds': finish_sec,
+                    'lap_time_mmss': time_hms,
+                    'start_clock': start_clock_str,
+                    'finish_clock': finish_clock_str,
+                    'duration': format_duration(duration_sec),
+                    'plate': plate_text,
+                    'plate_confidence': plate_confidence,
+                    'evidence_path': evidence_path,
+                    'car_id': car_id,
+                    'flags': flags,
+                }
+                lap_records.append(lap_record)
+
+                if notify_callback:
+                    try:
+                        notify_callback(lap_record)
+                    except Exception as e:
+                        logger.error(f"Notify callback error: {e}")
+
+            # DEBUG_VIDEO: write an annotated frame (lazy-create the writer).
+            if DEBUG_VIDEO:
+                try:
+                    if debug_writer is None:
+                        import os as _os
+                        _os.makedirs(DEBUG_VIDEO_DIR, exist_ok=True)
+                        h0, w0 = frame.shape[:2]
+                        debug_path = str(Path(DEBUG_VIDEO_DIR) / f"{job_id}.mp4")
+                        debug_writer = cv2.VideoWriter(
+                            debug_path, cv2.VideoWriter_fourcc(*"mp4v"),
+                            float(max(1, FPS_FOR_PROCESSING)), (w0, h0),
+                        )
+                        logger.info(f"DEBUG_VIDEO enabled -> {debug_path}")
+                    annotated = draw_debug_overlay(
+                        frame.copy(), detections, counter, voter,
+                        s_line if two_line else s_line,
+                        finish_line if two_line else None,
+                        format_clock(clock_dt) or format_timestamp_hms(timestamp_sec),
+                    )
+                    debug_writer.write(annotated)
+                except Exception as e:
+                    logger.debug(f"DEBUG_VIDEO frame error: {e}")
+
+            # Throttled progress report for the web UI.
+            _report_progress(frame_idx, expected_total, len(lap_records), len(track_data))
+
+            if frame_idx > 0 and frame_idx % 200 == 0:
+                logger.info(
+                    f"Processed {frame_idx} frames, {len(track_data)} tracks, "
+                    f"{len(lap_records)} laps"
+                )
+    except Exception as e:
+        logger.error(f"Error during streaming processing: {e}")
+        raise
+    finally:
+        if debug_writer is not None:
+            debug_writer.release()
+            logger.info(f"DEBUG_VIDEO saved: {debug_path}")
+
+    # Log cars that started a lap but never finished (incomplete at end of video).
+    # Open laps dropped at an assembled-video gap are NOT counted as unpaired:
+    # their cause (missing footage) is already known and shown elsewhere.
+    unpaired_start = unpaired_finish = None
+    if two_line:
+        for tid, st in counter.track_states.items():
+            if st.get('in_lap'):
+                logger.info(f"Track {tid} ended WAITING_FINISH (incomplete lap, not counted)")
+        unpaired_start = counter.unpaired_start + counter.open_laps()
+        unpaired_finish = counter.unpaired_finish
+        logger.info(
+            f"Self-check: {unpaired_start} START without FINISH, "
+            f"{unpaired_finish} FINISH without START (crossings not turned into laps)"
+        )
+
+    # Final progress tick (100%).
+    _report_progress(
+        max(processed_frames, expected_total_final),
+        max(processed_frames, expected_total_final),
+        len(lap_records), len(track_data), force=True,
+    )
+
+    # ===== Final reconciliation: assign each track its consensus plate =====
+    # Using ALL frames, not just the crossing frame, is the highest-accuracy
+    # signal we have. Every lap row of the track is updated to that plate and
+    # linked to a car, so the report groups correctly by real plate.
+    logger.info("Reconciling identities (body numbers + plates) from per-track votes...")
+    if stitcher.stitches:
+        logger.info(f"Track stitching: {len(stitcher.stitches)} tracker id switch(es) bridged")
+
+    # Cross-track merge: tracks that are clearly the same car (same / OCR-near
+    # plate, same body number) become one identity - unless they were on
+    # camera at the same time, which proves they are two cars.
+    merged: Dict[int, Dict[str, Any]] = {}
+    if IDENTITY_MERGE_ENABLED and track_laps:
+        candidates = []
+        for tid in track_laps:
+            plate, pconf, pvotes = voter.consensus(tid)
+            number = None
+            if CAR_NUMBER_ENABLED:
+                num, nconf, nvotes = number_voter.consensus(tid)
+                if num is not None and nvotes >= CAR_NUMBER_MIN_VOTES and nconf >= CAR_NUMBER_MIN_CONF:
+                    number = num
+            meta = track_data.get(tid, {})
+            candidates.append({
+                "cid": tid,
+                "plate": plate if plate != "UNKNOWN" else None,
+                "conf": float(pconf), "votes": int(pvotes), "number": number,
+                "first_ts": float(meta.get('first_timestamp', 0.0)),
+                "last_ts": float(meta.get('last_timestamp', 0.0)),
+            })
+        merged = merge_identities(candidates)
+        seen_groups = set()
+        for tid, info in merged.items():
+            key = tuple(sorted(info["members"]))
+            if len(key) > 1 and key not in seen_groups:
+                seen_groups.add(key)
+                logger.info(
+                    f"Tracks {', '.join(map(str, key))} merged as one car {info['identity']} "
+                    f"({info['votes']} votes, conf {info['conf']:.2f})"
+                )
+
+    reconciled = 0
+    for track_id, laps_for_track in track_laps.items():
+        if track_id in merged:
+            info = merged[track_id]
+            plate, conf, source = info["identity"], info["conf"], info["source"]
+        else:
+            plate, conf, source = _track_identity(track_id, voter, number_voter)
+        if plate is None:
+            continue
+        if source == "plate" and conf < MIN_PLATE_CONFIDENCE:
+            continue
+        if source == "number":
+            logger.info(f"Track {track_id} identified as school car {plate} (conf {conf:.2f})")
+        track_uuid = laps_for_track[0][1]
+        now = utcnow()
+        car_id = upsert_car(plate, first_seen=now, last_seen=now)
+        update_track_plate(
+            job_id=job_id,
+            track_uuid=track_uuid,
+            plate=plate,
+            plate_confidence=conf,
+            car_id=car_id,
+        )
+        reconciled += 1
+        # Reflect the consensus in the in-memory records too, and log any change.
+        for rec in lap_records:
+            if rec['track_id'] == track_id:
+                old = rec.get('plate')
+                if old and old != "UNKNOWN" and old != plate:
+                    logger.info(
+                        f"Track {track_id} plate changed {old} -> {plate} after OCR voting"
+                    )
+                rec['plate'] = plate
+                rec['plate_confidence'] = conf
+                rec['car_id'] = car_id
+    logger.info(f"Reconciled plates for {reconciled} track(s)")
+
+    if clock.rejected_readings:
+        logger.info(
+            f"Clock OCR: {clock.rejected_readings} reading(s) disagreed with the running "
+            f"clock and were not trusted without confirmation"
+        )
+
+    # Per-car summary straight from the DB (source of truth after reconciliation).
+    cars_summary = get_car_lap_summary(job_id)
+
+    # Session real-time window from the burned-in clock.
+    session_start_clock = clock.clock_at(0.0)
+    session_end_clock = clock.clock_at(last_ts)
+    try:
+        from db import set_session_clocks
+        set_session_clocks(job_id, session_start_clock, session_end_clock)
+    except Exception as e:
+        logger.debug(f"set_session_clocks failed: {e}")
+
+    unique_tracks = set(r['track_uuid'] for r in lap_records)
+    result = {
+        'status': 'completed',
+        'total_tracks': len(unique_tracks),
+        'total_laps': len(lap_records),
+        'laps': lap_records,
+        'cars': cars_summary,
+        'session_start_clock': format_clock(session_start_clock),
+        'session_end_clock': format_clock(session_end_clock),
+        'clock_available': clock.has_anchor,
+        'unpaired_start': unpaired_start,
+        'unpaired_finish': unpaired_finish,
+    }
+    logger.info(
+        f"Processing complete: {result['total_tracks']} tracks, "
+        f"{result['total_laps']} laps, {len(cars_summary)} car(s) with plates. "
+        f"Session {result['session_start_clock']} -> {result['session_end_clock']}"
+    )
+    return result

@@ -1,0 +1,47 @@
+{% from "_macros.html" import status_badge, laps_ru %}
+{% if not jobs %}
+  <div class="empty">
+    <span class="e-ico">🏁</span>
+    <div>Пока нет задач — загрузите первое видео выше.</div>
+  </div>
+{% else %}
+<table class="grid">
+  <thead>
+    <tr>
+      <th>Задача</th><th class="hide-sm">Файл</th><th>Статус</th>
+      <th>Прогресс</th><th>Результат</th><th><span class="vh">Действия</span></th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for j in jobs %}
+    <tr>
+      <td><code>{{ j.job_id }}</code></td>
+      <td class="ellipsis hide-sm" title="{{ j.original_filename or '' }}">{{ j.original_filename or '—' }}</td>
+      <td>{{ status_badge(j.status) }}</td>
+      <td>
+        {% if j.status in ('processing','queued','downloaded','assembling') %}
+          <div class="progress">
+            <div class="bar"><div class="bar-fill" style="width: {{ j.progress_percent or 0 }}%"></div></div>
+            <span class="pct">{{ (j.progress_percent or 0) | round(0) | int }}%</span>
+          </div>
+        {% else %}<span class="small muted">—</span>{% endif %}
+      </td>
+      <td class="t-num">
+        {% if j.status == 'completed' %}<b>{{ laps_ru(j.total_laps) }}</b> <span class="muted">· маш.: {{ j.total_tracks or 0 }}</span>{% else %}<span class="muted">—</span>{% endif %}
+      </td>
+      <td>
+        {% if j.status == 'created' %}
+          <a class="btn small primary" href="/jobs/{{ j.job_id }}/configure">Настроить</a>
+        {% elif j.status == 'parts' %}
+          <a class="btn small primary" href="/jobs/{{ j.job_id }}/assemble">Собрать</a>
+        {% elif j.status == 'assembling' %}
+          <a class="btn small" href="/jobs/{{ j.job_id }}/assemble">Открыть</a>
+        {% else %}
+          <a class="btn small" href="/jobs/{{ j.job_id }}">Открыть</a>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}

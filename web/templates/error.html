@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Ошибка {{ code }} · Avtodrom Smart{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="err-hero">
+    <div class="code">{{ code }}</div>
+    <h1 class="err-title">
+      {% if code == 404 %}Страница не найдена
+      {% elif code == 403 %}Доступ запрещён
+      {% elif code >= 500 %}Что-то пошло не так
+      {% else %}Ошибка{% endif %}
+    </h1>
+    <p class="err-detail">{{ detail }}</p>
+    <a class="btn primary" href="/">На главную</a>
+  </div>
+</section>
+{% endblock %}

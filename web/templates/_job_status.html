@@ -1,0 +1,154 @@
+{% from "_macros.html" import status_badge, laps_ru %}
+{% if job.status in ('created',) %}
+  <div class="empty">
+    <span class="e-ico" aria-hidden="true">🎬</span>
+    <div class="muted" style="margin-bottom:14px">Задача создана. Отметьте линии старта и финиша, чтобы запустить подсчёт кругов.</div>
+    <a class="btn primary" href="/jobs/{{ job.job_id }}/configure">Настроить линии</a>
+  </div>
+
+{% elif job.status == 'parts' %}
+  <div class="empty">
+    <span class="e-ico" aria-hidden="true">🧩</span>
+    <div class="muted" style="margin-bottom:14px">Запись загружена частями. Проверьте порядок по времени и склейте её в одно видео.</div>
+    <a class="btn primary" href="/jobs/{{ job.job_id }}/assemble">Проверить порядок частей</a>
+  </div>
+
+{% elif job.status == 'assembling' %}
+  <p>{{ status_badge(job.status) }}</p>
+  <p class="muted">Части склеиваются в одну запись по цепочке времени.
+    <a href="/jobs/{{ job.job_id }}/assemble">Следить на странице сборки</a>.</p>
+
+{% elif job.status in ('queued','downloaded','processing') %}
+  <div class="progress-head" data-pct="{{ job.progress_percent or 0 }}">
+    {{ status_badge(job.status) }}
+    <span class="progress-pct">{{ job.progress_percent or 0 }}%</span>
+  </div>
+  <div class="bar big"><div class="bar-fill" style="width: {{ job.progress_percent or 0 }}%"></div></div>
+  <p class="progress-meta">
+    Кадры {{ job.progress_frames or 0 }} из {{ job.total_frames or '?' }} · засчитано: {{ laps_ru(job.total_laps) }}
+  </p>
+  <p class="hint">
+    {% if job.status == 'queued' %}Ожидает свободного обработчика…
+    {% elif job.status == 'downloaded' %}Видео получено — начинаем распознавание…
+    {% else %}Идёт распознавание номеров и подсчёт кругов.{% endif %}
+    Можно закрыть страницу — обработка идёт в фоне.
+  </p>
+
+{% elif job.status == 'failed' %}
+  <span id="job-final" hidden></span>
+  {% if assemble_failed %}
+  <h2 class="fail-title">Не удалось склеить части</h2>
+  <p>{{ status_badge(job.status) }}</p>
+  <p class="muted">Откройте страницу сборки — там видно, на чём остановилось, можно поменять порядок и попробовать ещё раз.</p>
+  <details class="tech">
+    <summary>Технические детали ошибки</summary>
+    <pre class="errbox">{{ job.error_message or 'неизвестная ошибка' }}</pre>
+  </details>
+  <div class="actions">
+    <a class="btn primary" href="/jobs/{{ job.job_id }}/assemble">К сборке частей</a>
+    <a class="btn" href="/">Создать новую задачу</a>
+  </div>
+  {% else %}
+  <h2 class="fail-title">Не удалось обработать видео</h2>
+  <p>{{ status_badge(job.status) }}</p>
+  <p class="muted">Чаще всего помогает проверить, что файл — целое видео (не битый), и создать задачу заново.</p>
+  <details class="tech">
+    <summary>Технические детали ошибки</summary>
+    <pre class="errbox">{{ job.error_message or 'неизвестная ошибка' }}</pre>
+  </details>
+  <div class="actions">
+    <a class="btn primary" href="/">Создать новую задачу</a>
+    <a class="btn" href="/jobs/{{ job.job_id }}/configure">Изменить линии и перезапустить</a>
+  </div>
+  {% endif %}
+
+{% elif job.status == 'completed' %}
+  <span id="job-final" hidden></span>
+  <div class="row-between">
+    <h2>Результаты</h2>
+    <div class="actions" style="margin-top:0">
+      <a class="btn small" href="/jobs/{{ job.job_id }}/report.csv" title="Все круги всех машин одним файлом — открывается в Excel">Скачать CSV</a>
+      {% if video_available %}
+      <a class="btn small" href="/jobs/{{ job.job_id }}/configure" title="Открыть линии прошлого запуска и обработать видео заново. Старые результаты будут заменены.">Пересчитать заново</a>
+      {% else %}
+      <span class="chip small" title="Исходное видео удалено с диска, обработать заново нельзя">видео удалено</span>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="stat-row">
+    <div class="stat"><div class="v">{{ report.cars | selectattr('plate','ne','UNKNOWN') | list | length if report else 0 }}</div><div class="k">Машин с номером</div></div>
+    <div class="stat"><div class="v">{{ report.total_laps if report else 0 }}</div><div class="k">Всего кругов</div></div>
+    {% if report and report.best_lap %}
+    <div class="stat wide"><div class="v">{{ report.best_lap.duration }}</div><div class="k">Лучший круг</div></div>
+    {% endif %}
+    {% if report and report.flagged_laps %}
+    <div class="stat"><div class="v warn">{{ report.flagged_laps }}</div><div class="k" title="Круги с пометкой ⚠ — наведите на неё, чтобы увидеть причину">Проверить</div></div>
+    {% endif %}
+    {% if report and report.session_start %}
+    <div class="stat wide"><div class="v">{{ report.session_start }}–{{ report.session_end }}</div><div class="k">Время сессии</div></div>
+    {% endif %}
+    {% set sc = report.self_check if report else none %}
+    {% if sc %}
+    <div class="stat"><div class="v{% if sc.level == 'warn' %} warn{% endif %}">{{ sc.unpaired }}</div><div class="k" title="Пересечения линии, которые не сложились в круг: СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}">Без пары</div></div>
+    {% endif %}
+  </div>
+
+  {% if sc and sc.level == 'warn' %}
+  <div class="notice notice-warn">
+    <b>Возможно, часть кругов потеряна.</b>
+    {{ sc.unpaired }} пересечений линий не сложились в круг
+    (СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}),
+    это {{ sc.share_pct }}% всех событий. Обычно так бывает, когда машину теряют между линиями:
+    линия закрыта деревом или столбом, нарисована короче полосы или стоит там, где машины мелкие.
+    Попробуйте перенести линии на открытый участок и <a href="/jobs/{{ job.job_id }}/configure">пересчитать</a>.
+    Часть таких событий бывает и нормой: машина в начале или конце записи, заезд не по маршруту.
+  </div>
+  {% elif sc and sc.level == 'info' %}
+  <p class="hint">Самопроверка: {{ sc.unpaired }} пересечений линий не сложились в круг ({{ sc.share_pct }}% событий) — в пределах нормы.</p>
+  {% endif %}
+
+  {% if not report or not report.cars %}
+    <div class="empty">
+      <span class="e-ico" aria-hidden="true">🏁</span>
+      <div>Кругов не обнаружено.</div>
+      <p class="hint">Проверьте положение линий старта и финиша и <a href="/jobs/{{ job.job_id }}/configure">запустите обработку заново</a>.</p>
+    </div>
+  {% else %}
+    {% for car in report.cars %}
+    <div class="car-block">
+      <h3>
+        {% if car.plate != 'UNKNOWN' %}<span class="plate">{{ car.plate }}</span>{% else %}<span class="plate unknown">БЕЗ НОМЕРА</span>{% endif %}
+        <span class="chip small">{{ laps_ru(car.laps) }}</span>
+        {% if car.plate != 'UNKNOWN' %}
+        <span class="confidence" title="Средняя уверенность распознавания номера по всем проездам этой машины. На подсчёт кругов не влияет.">номер распознан на {{ (car.confidence * 100) | round(0) | int }}%</span>
+        {% endif %}
+      </h3>
+      {% if car.plate == 'UNKNOWN' and car.rows | selectattr('evidence') | list %}
+      <p class="hint" style="margin:0 0 8px">Откройте «Кадр» у любого круга — по скриншоту обычно видно, чья это машина.</p>
+      {% endif %}
+      <div class="table-scroll">
+      <table class="grid">
+        <thead><tr><th>Круг</th><th>Старт</th><th>Финиш</th><th>Время круга</th><th><span class="vh">Действия</span></th></tr></thead>
+        <tbody>
+        {% for r in car.rows %}
+          <tr{% if r.is_best %} class="best"{% endif %}>
+            <td class="t-num">{{ r.n }}</td>
+            <td class="t-num">{{ r.start }}</td>
+            <td class="t-num">{{ r.finish }}</td>
+            <td class="t-num lap-time">{{ r.duration }}{% if r.is_best %}<span class="lap-flag">лучший</span>{% endif %}{% if r.flags %}<span class="lap-flag warn" title="{{ r.flag_text }}" aria-label="Проверьте: {{ r.flag_text }}">⚠ проверить</span>{% endif %}</td>
+            <td style="white-space:nowrap">
+              {% if video_available and r.seek is not none %}<button type="button" class="btn small" onclick="seekVideo({{ r.seek }})" aria-label="Показать круг {{ r.n }} в видео">▶<span class="btn-label">&nbsp;Смотреть</span></button>{% endif %}
+              {% if r.evidence %}<a class="btn small" href="/evidence/{{ r.evidence }}" target="_blank" aria-label="Скриншот круга {{ r.n }}">📷<span class="btn-label">&nbsp;Кадр</span></a>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endfor %}
+  {% endif %}
+{% else %}
+  <p class="muted">Статус: {{ status_badge(job.status) }}</p>
+{% endif %}

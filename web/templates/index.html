@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Задачи · Avtodrom Smart{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Новая задача</h1>
+  <p class="sub">Загрузите запись с автодрома — система подсчитает круги каждой машины по номеру и времени.</p>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab active" data-mode="file">Файл</button>
+    {% if allow_server_path %}<button type="button" class="tab" data-mode="server_path">Путь на сервере</button>{% endif %}
+    <button type="button" class="tab" data-mode="url">Ссылка</button>
+  </div>
+
+  <form action="/upload" method="post" enctype="multipart/form-data" id="upload-form">
+    <input type="hidden" name="mode" id="mode" value="file">
+
+    <div class="pane" data-pane="file">
+      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Выбрать видеофайлы">
+        <span class="dz-ico" aria-hidden="true">🎞️</span>
+        <div><b>Перетащите видео сюда</b> или нажмите, чтобы выбрать</div>
+        <div class="hint">MP4 · AVI · MKV · MOV · WEBM · можно сразу несколько частей одной записи</div>
+        <input type="file" name="file" id="file-input" accept="video/*" multiple hidden>
+        <div class="dz-file" id="dz-file"></div>
+      </div>
+      <p class="hint">Один файл — сразу к разметке линий. Несколько файлов (камера пишет день частями) — программа определит их время, предложит порядок и склеит в одну запись. Для очень больших дневных файлов лучше «Путь на сервере» или «Ссылка».</p>
+    </div>
+
+    {% if allow_server_path %}
+    <div class="pane hidden" data-pane="server_path">
+      <label>Абсолютный путь к видео на сервере / NAS</label>
+      <input type="text" name="server_path" placeholder="/data/cam1/2026-05-26_full_day.mp4">
+      <p class="field-err" id="server-path-err" hidden>Укажите абсолютный путь на сервере (начинается с /).</p>
+      <p class="hint">Файл не копируется через браузер — обрабатывается на месте. Можно указать <b>папку с частями</b> — они будут склеены по времени. Идеально для огромных записей.</p>
+    </div>
+    {% endif %}
+
+    <div class="pane hidden" data-pane="url">
+      <label>Прямая ссылка или ссылка Google Drive</label>
+      <input type="text" name="url" placeholder="https://drive.google.com/file/d/.../view">
+      <p class="field-err" id="url-err" hidden>Укажите прямую ссылку на видео (начинается с http:// или https://).</p>
+      <p class="hint">Файл скачает воркер. Для Google Drive нужен настроенный rclone.</p>
+    </div>
+
+    <div class="bar big" id="upload-progress" hidden><div class="bar-fill" style="width:0%"></div></div>
+    <p class="hint" id="upload-progress-text" hidden></p>
+
+    <button type="submit" class="btn primary block">Загрузить и настроить линии</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="row-between">
+    <h2>Задачи</h2>
+    <span class="chip small" id="jobs-refresh">обновляется автоматически</span>
+  </div>
+  <div class="stats">
+    <div class="stat"><div class="v">{{ jobs | length }}</div><div class="k">Всего задач</div></div>
+    <div class="stat"><div class="v ok">{{ jobs | selectattr('status','equalto','completed') | list | length }}</div><div class="k">Завершено</div></div>
+    <div class="stat"><div class="v warn">{{ jobs | selectattr('status','in',['processing','queued','downloaded']) | list | length }}</div><div class="k">В работе</div></div>
+    {% set failed_count = jobs | selectattr('status','equalto','failed') | list | length %}
+    {% if failed_count %}<div class="stat"><div class="v err">{{ failed_count }}</div><div class="k">Ошибки</div></div>{% endif %}
+  </div>
+  <div id="jobs-table">
+    {% include "_jobs_table.html" %}
+  </div>
+</section>
+{% endblock %}

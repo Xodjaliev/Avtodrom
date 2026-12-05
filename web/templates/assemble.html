@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Сборка из частей · {{ job.job_id }} · Avtodrom Smart{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="row-between">
+    <h1>Сборка записи из частей</h1>
+    <span class="chip"><code>{{ job.job_id }}</code></span>
+  </div>
+  <p class="sub">
+    Камера отдаёт день несколькими файлами. Время начала каждой части определено
+    автоматически — проверьте, что порядок верный и в записи нет дыр. Программа
+    склеит части в одну запись строго по цепочке времени.
+  </p>
+  <div id="assemble-block" data-job="{{ job.job_id }}">
+    {% include "_parts_list.html" %}
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>window.initAssembleEditor && window.initAssembleEditor();</script>
+{% endblock %}

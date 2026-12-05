@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Задача {{ job.job_id }} · Avtodrom Smart{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="row-between">
+    <h1 class="ellipsis">{{ job.original_filename or 'Задача' }}</h1>
+    <a class="btn small" href="/">← Все задачи</a>
+  </div>
+  <p class="caption" style="margin:4px 0 16px">ID <code>{{ job.job_id }}</code></p>
+
+  {% if video_available %}
+  <video id="player" class="player" src="/video/{{ job.job_id }}" controls preload="metadata"></video>
+  <p class="hint" style="margin:0 0 14px">Когда отчёт готов, кнопка «Смотреть» у каждого круга перематывает запись на момент проезда.</p>
+  {% endif %}
+
+  <div id="status-block" data-job="{{ job.job_id }}"
+       data-done="{{ 'yes' if job.status in ('completed','failed') else 'no' }}">
+    {% include "_job_status.html" %}
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>window.initJobPolling && window.initJobPolling();</script>
+{% endblock %}

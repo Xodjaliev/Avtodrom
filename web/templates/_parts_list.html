@@ -1,0 +1,253 @@
+{% from "_macros.html" import parts_ru %}
+{% set source_labels = {
+  'manual': 'исправлено вручную',
+  'ocr': 'часы на видео',
+  'filename': 'из имени файла',
+  'meta': 'метаданные файла'
+} %}
+{# Polled editor fragment. Every mutable form carries the same revision token;
+   stale requests are rejected server-side instead of applying to new OCR data.
+   The JS (initAssembleEditor) re-renders the timeline / missing report / chain
+   notes client-side from the rows' data-* attributes on every reorder. #}
+<div class="assemble-state" data-rev="{{ rev }}" data-state="{{ job.status }}"
+     data-tol="{{ gap_tolerance }}" data-overlap-tol="{{ overlap_tolerance }}"
+     data-analyzing="{{ 'yes' if analyzing else 'no' }}"
+     data-expected-start="{{ expected_start_epoch }}" data-expected-end="{{ expected_end_epoch }}"
+     {% if next_url %}data-next="{{ next_url }}"{% endif %}>
+
+{% if next_url %}
+  <p class="muted">Сборка завершена — <a href="{{ next_url }}">продолжить</a>.</p>
+
+{% elif job.status == 'assembling' %}
+  {% set pct = job.progress_percent or 0 %}
+  <div class="empty">
+    <div class="assemble-progress-title">
+      <b>Проверяю и соединяю части…</b>
+      {% if assembly_phase == 'reencode' %}<span class="chip small" title="Быстрая склейка не подошла — видео пересжимается заново, это заметно дольше">перекодирование</span>{% endif %}
+    </div>
+    <div class="bar big" style="max-width:520px;margin:14px auto 6px"><div class="bar-fill" style="width: {{ pct }}%"></div></div>
+    <p class="small muted">
+      {{ pct | round(0) | int }}%
+      {% if job.total_frames %} · {{ ((job.progress_frames or 0) / 60) | round(0) | int }} мин из {{ ((job.total_frames or 0) / 60) | round(0) | int }} мин видео{% endif %}
+    </p>
+    <p class="hint">Результат сначала создаётся во временном файле, затем проверяются длительность и все стыки. Страница обновится автоматически.</p>
+  </div>
+
+{% else %}
+  {% if job.status == 'failed' %}
+  <div class="notice notice-warn">
+    <b>Сборка не завершена.</b> Исходные части сохранены, поэтому цепочку можно исправить и запустить повторно.
+  </div>
+  <details class="tech">
+    <summary>Технические детали ошибки</summary>
+    <pre class="errbox">{{ job.error_message or 'неизвестная ошибка' }}</pre>
+  </details>
+  {% endif %}
+
+  {% if analyzing %}
+  <div class="notice notice-info" id="analyzing-note">
+    <span class="spinner spinner-sm" aria-hidden="true"></span>
+    <b>Распознаю часы в кадре.</b> После завершения список автоматически отсортируется. Изменение порядка и запуск временно заблокированы, чтобы OCR не затёр вашу проверку.
+  </div>
+  {% endif %}
+
+  {# ---- 1. Summary tiles ---- #}
+  <div class="parts-summary" aria-label="Сводка временной цепочки">
+    <div><span>Частей</span><b>{{ parts | length }}</b></div>
+    <div><span>Видео</span><b>{{ total_h }}</b></div>
+    <div><span>Первый кадр</span><b id="first-summary-value">{{ first_h }}</b></div>
+    <div><span>Последний кадр</span><b id="last-summary-value">{{ last_h }}</b></div>
+    <div class="{{ 'summary-danger' if gap_seconds else '' }}"><span>Не хватает</span><b id="gap-summary-value">{{ gap_h }}</b></div>
+  </div>
+
+  {# ---- 2. Timeline (rendered by JS from the rows) ---- #}
+  <section class="timeline-card" aria-label="Шкала времени записи">
+    <div class="timeline-head">
+      <b>Шкала времени</b>
+      <span class="hint">Части расставлены по времени начала. Наведите на блок — подсветится строка, клик — перейти к ней.</span>
+    </div>
+    <div class="timeline" id="timeline"><p class="hint">Шкала строится в браузере…</p></div>
+    <div class="tl-legend">
+      <span><i class="tl-legend-part"></i>часть записи</span>
+      <span><i class="tl-legend-gap"></i>нет записи</span>
+      <span><i class="tl-legend-overlap"></i>перекрытие</span>
+      <span><i class="tl-legend-expected"></i>ожидаемый период</span>
+    </div>
+  </section>
+
+  {# ---- 3. What is missing ---- #}
+  <section id="missing-report" class="missing-report{% if not missing and not untimed_names and timed_count %} ok{% endif %}" aria-live="polite">
+    {% if missing or untimed_names %}
+      <b>Чего не хватает</b>
+      <ul>
+        {% for m in missing %}
+        <li><b>{{ m.from_h }} – {{ m.to_h }}</b> · {{ m.dur_h }} · {{ m.label }}</li>
+        {% endfor %}
+        {% for n in untimed_names %}
+        <li>время не распознано: {{ n }} — исправьте вручную в строке части</li>
+        {% endfor %}
+      </ul>
+    {% elif timed_count %}
+      <b>Пропусков нет</b> — цепочка непрерывна от первого до последнего кадра.
+    {% else %}
+      <b>Время частей не определено.</b> Укажите его вручную в строках ниже.
+    {% endif %}
+  </section>
+
+  <details class="window-editor" {% if boundary_issues %}open{% endif %}>
+    <summary>Проверить начало и конец всей записи</summary>
+    <p class="hint">Внутренние пропуски видны автоматически. Чтобы заметить отсутствующий первый или последний файл, укажите ожидаемый период — например, 10.07.2026 08:00–20:00.</p>
+    <form action="/jobs/{{ job.job_id }}/parts/window" method="post" class="window-form">
+      <input type="hidden" name="rev" value="{{ rev }}" data-rev-field>
+      <label>Ожидаемое начало
+        <input type="datetime-local" name="expected_start" step="1" value="{{ expected_start_input }}">
+      </label>
+      <label>Ожидаемый конец
+        <input type="datetime-local" name="expected_end" step="1" value="{{ expected_end_input }}">
+      </label>
+      <button type="submit" class="btn">Проверить период</button>
+    </form>
+    {% if boundary_issues %}
+    <div class="boundary-list">
+      {% for it in boundary_issues %}
+      <div class="boundary-note {{ it.type }}">{{ it.text }}</div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </details>
+
+  {% if camera_conflict %}
+  <div class="notice notice-danger" role="alert">
+    <b>Обнаружены разные камеры: {{ camera_ids | join(', ') }}.</b>
+    Их нельзя соединять в одну цепочку — исключите лишние части и создайте для другой камеры отдельную задачу.
+  </div>
+  {% elif profile_mismatch %}
+  <div class="notice notice-info">
+    Разрешение или кодек частей различаются. Это допустимо, но FFmpeg выполнит проверку и при необходимости перекодирует итоговый файл.
+  </div>
+  {% endif %}
+
+  {% set problem_count = issues | rejectattr('type', 'equalto', 'ok') | list | length %}
+  <div id="chain-summary" class="notice {{ 'notice-danger' if blocking else 'notice-warn' }}" role="status"
+       {% if problem_count == 0 and not boundary_issues %}hidden{% endif %}>
+    {% if blocking %}
+      <b>Сборка заблокирована.</b> Исправьте порядок или перекрытие, отмеченное между частями.
+    {% else %}
+      <b>В цепочке есть пропуски или неизвестные таймкоды.</b> Добавьте недостающий файл либо явно подтвердите продолжение. Временной пропуск не заполняется чёрным видео.
+    {% endif %}
+  </div>
+
+  {# ---- 4. Parts list ---- #}
+  <div class="editor-toolbar">
+    <div class="editor-toolbar-left">
+      <button type="button" class="btn" id="auto-sort" {% if analyzing %}disabled{% endif %}>Сортировать по времени</button>
+      <span class="hint">Порядок ниже — это порядок склейки. Перетаскивайте строки или пользуйтесь стрелками.</span>
+    </div>
+    <span id="order-save-state" class="hint" aria-live="polite">Порядок сохраняется автоматически</span>
+  </div>
+
+  <ol id="parts-list" class="parts-list" aria-label="Части записи по порядку">
+    {% for p in parts %}
+    <li class="part-row" data-id="{{ p.id }}" data-name="{{ p.name }}"
+        data-start="{{ p.epoch if p.epoch is not none else '' }}"
+        data-dur="{{ p.dur or '' }}" draggable="{{ 'false' if analyzing else 'true' }}">
+      <span class="part-num" aria-hidden="true">{{ loop.index }}</span>
+
+      <button type="button" class="part-preview" data-preview-id="{{ p.id }}" data-preview-name="{{ p.name }}"
+              aria-label="Просмотреть часть «{{ p.name }}»">
+        <span class="boundary-thumbs">
+          {% if p.thumb_start %}
+          <span><img class="part-thumb" src="/frame/{{ p.thumb_start }}.jpg" alt="Начало «{{ p.name }}»"><small>начало</small></span>
+          {% else %}<span class="part-thumb placeholder" aria-hidden="true">🎞</span>{% endif %}
+          {% if p.thumb_end %}
+          <span><img class="part-thumb" src="/frame/{{ p.thumb_end }}.jpg" alt="Конец «{{ p.name }}»"><small>конец</small></span>
+          {% endif %}
+        </span>
+        <span class="preview-label">▶ Просмотреть</span>
+      </button>
+
+      <span class="part-meta">
+        <span class="part-name" title="{{ p.name }}">{{ p.name }}</span>
+        <span class="part-time">
+          {% if p.start_h %}<b>{{ p.start_h }}</b> – {{ p.end_h or '?' }}{% else %}<b class="time-unknown">время не распознано</b>{% endif %}
+          · {{ p.dur_h }}
+          {% if p.src %}<span class="src-tag {{ p.src }}">{{ source_labels.get(p.src, p.src) }}</span>{% endif %}
+        </span>
+        {% if p.clock_start or p.clock_end %}
+        <span class="clock-strips" title="Полоса кадра с часами регистратора — сверьте с временем выше">
+          {% if p.clock_start %}<span class="clock-strip"><img src="/frame/{{ p.clock_start }}.jpg" alt="Часы в кадре в начале части" loading="lazy"><small>часы в кадре · начало</small></span>{% endif %}
+          {% if p.clock_end %}<span class="clock-strip"><img src="/frame/{{ p.clock_end }}.jpg" alt="Часы в кадре в конце части" loading="lazy"><small>часы в кадре · конец</small></span>{% endif %}
+        </span>
+        {% endif %}
+        <span class="part-tech">{{ p.width }}×{{ p.height }} · {{ p.vcodec }}{% if p.camera %} · камера {{ p.camera }}{% endif %}</span>
+        <details class="part-time-edit">
+          <summary>Исправить время начала</summary>
+          <form action="/jobs/{{ job.job_id }}/parts/time" method="post" class="inline-time-form">
+            <input type="hidden" name="part_id" value="{{ p.id }}">
+            <input type="hidden" name="rev" value="{{ rev }}" data-rev-field>
+            <input type="datetime-local" name="start" step="1" value="{{ p.start_input or '' }}" required>
+            <button type="submit" class="btn small">Сохранить</button>
+          </form>
+        </details>
+      </span>
+
+      <span class="part-actions">
+        <span class="part-order">
+          <button type="button" class="order-btn" data-dir="up" aria-label="Передвинуть часть выше" {% if analyzing %}disabled{% endif %}>▲</button>
+          <button type="button" class="order-btn" data-dir="down" aria-label="Передвинуть часть ниже" {% if analyzing %}disabled{% endif %}>▼</button>
+        </span>
+        <form action="/jobs/{{ job.job_id }}/parts/remove" method="post" class="remove-part-form">
+          <input type="hidden" name="part_id" value="{{ p.id }}">
+          <input type="hidden" name="rev" value="{{ rev }}" data-rev-field>
+          <button type="submit" class="icon-btn danger" title="Исключить эту часть" aria-label="Исключить часть">×</button>
+        </form>
+      </span>
+    </li>
+    {% if not loop.last and issues | length > loop.index0 %}
+    {% set it = issues[loop.index0] %}
+    <li class="chain-note {{ 'order-err' if it.type == 'order' else it.type }}" data-note>{{ it.text }}</li>
+    {% endif %}
+    {% endfor %}
+  </ol>
+
+  {# ---- 5. Actions ---- #}
+  <form action="/jobs/{{ job.job_id }}/assemble/start" method="post" id="assemble-form"
+        data-blocking="{{ 'yes' if blocking else 'no' }}" data-needs-ack="{{ 'yes' if confirmable else 'no' }}"
+        data-camera-conflict="{{ 'yes' if camera_conflict else 'no' }}"
+        data-boundary-needs-ack="{{ 'yes' if boundary_confirmable else 'no' }}">
+    <input type="hidden" name="order" id="order" value="{{ parts | map(attribute='id') | join(',') }}">
+    <input type="hidden" name="rev" value="{{ rev }}" data-rev-field>
+    <label class="ack-row{% if not confirmable or blocking %} hidden{% endif %}" id="ack-row">
+      <input type="checkbox" name="acknowledge_issues" value="yes" id="acknowledge-issues">
+      <span>Я проверил порядок и понимаю, что в отмеченных интервалах видео отсутствует; круги внутри них посчитаны не будут.</span>
+    </label>
+    <button type="submit" class="btn primary block" id="assemble-submit"
+            {% if analyzing or blocking or confirmable %}disabled{% endif %}>
+      Проверить и склеить {{ parts_ru(parts | length) }}
+    </button>
+    <p class="hint">После проверенной сборки отметите линии старта и финиша, затем начнётся подсчёт кругов по всей записи.</p>
+  </form>
+
+  <details class="tech add-parts" {% if gap_seconds %}open{% endif %}>
+    <summary>Добавить недостающие части</summary>
+    <form action="/jobs/{{ job.job_id }}/parts/add" method="post" enctype="multipart/form-data">
+      <label>Файлы с камеры</label>
+      <input type="file" name="file" accept="video/*" multiple>
+      {% if allow_server_path %}
+      <label>…или путь на сервере (файл или папка с частями)</label>
+      <input type="text" name="server_path" placeholder="/data/cam1/09.mp4">
+      {% endif %}
+      <button type="submit" class="btn block add-parts-submit">Добавить и перепроверить цепочку</button>
+    </form>
+  </details>
+
+  <dialog id="part-preview-dialog" class="preview-dialog">
+    <div class="preview-head">
+      <b id="part-preview-title">Просмотр части</b>
+      <button type="button" class="icon-btn" data-preview-close aria-label="Закрыть">×</button>
+    </div>
+    <video id="part-preview-video" controls preload="metadata" playsinline></video>
+    <p class="hint">Если браузер не поддерживает кодек AVI/MKV, ориентируйтесь по кадрам начала и конца; FFmpeg всё равно сможет обработать файл.</p>
+  </dialog>
+{% endif %}
+</div>
