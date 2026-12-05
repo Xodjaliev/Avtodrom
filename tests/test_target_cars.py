@@ -200,3 +200,39 @@ def test_stream_skips_frames_with_same_timestamps(tmp_path):
     for f in got:
         assert abs(int(f["frame"][0, 0, 0]) - f["original_frame_idx"] * 5) <= 3
         assert f["timestamp_sec"] == pytest.approx(f["original_frame_idx"] / 20.0, abs=0.06)
+
+
+@pytest.mark.slow
+def test_close_up_gets_fresh_attempts_after_budget_ran_out():
+    """Mid-distance reads used up the budget; the close-up still gets read."""
+    import processor
+    from utils.plate_ocr import CarNumberVoter, PlateVoter
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    rec = _FakeRecognizer([None] * processor.CAR_NUMBER_MAX_ATTEMPTS + ["3", "3", "3"])
+    nv, meta = CarNumberVoter(), {"plate_samples": 0}
+    i = 0
+    for _ in range(60):                                   # far-ish: digit unreadable
+        processor._maybe_sample_plate(rec, PlateVoter(), nv, frame, _det(h=130), meta, i, {"1", "3"})
+        i += 1
+    assert rec.number_calls == processor.CAR_NUMBER_MAX_ATTEMPTS   # budget spent, then it stopped
+    for _ in range(5):                                    # the car came close
+        processor._maybe_sample_plate(rec, PlateVoter(), nv, frame, _det(h=260), meta, i, {"1", "3"})
+        i += 1
+    assert processor._number_confirmed(nv, 7) and nv.consensus(7)[0] == "3"
+
+
+@pytest.mark.slow
+def test_car_without_digit_costs_bounded_attempts():
+    import processor
+    from utils.plate_ocr import CarNumberVoter, PlateVoter
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    rec = _FakeRecognizer([])                             # never reads a digit
+    nv, meta = CarNumberVoter(), {"plate_samples": 0}
+    i = 0
+    for h in range(60, 1300, 4):                          # drives from far away right up to the camera
+        for _ in range(3):
+            processor._maybe_sample_plate(rec, PlateVoter(), nv, frame, _det(h=h), meta, i, {"1", "3"})
+            i += 1
+    growth_steps = int(np.log(1300 / 60) / np.log(processor.CAR_NUMBER_REOPEN_GROWTH)) + 1
+    assert rec.number_calls <= processor.CAR_NUMBER_MAX_ATTEMPTS + growth_steps * processor.CAR_NUMBER_REOPEN_ATTEMPTS
+    assert rec.number_calls < 200

@@ -155,6 +155,12 @@ CAR_NUMBER_CONFIRM_VOTES = int(os.getenv("CAR_NUMBER_CONFIRM_VOTES", 3))
 # digit is never confirmed; this bounds the work spent on it).
 CAR_NUMBER_MAX_ATTEMPTS = int(os.getenv("CAR_NUMBER_MAX_ATTEMPTS", 30))
 
+# When those attempts are used up, give the car this many more each time it is
+# seen at least CAR_NUMBER_REOPEN_GROWTH times bigger than at its largest read
+# so far: its close-up (where the digit is readable) is never skipped.
+CAR_NUMBER_REOPEN_ATTEMPTS = int(os.getenv("CAR_NUMBER_REOPEN_ATTEMPTS", 8))
+CAR_NUMBER_REOPEN_GROWTH = float(os.getenv("CAR_NUMBER_REOPEN_GROWTH", 1.25))
+
 # License-plate OCR. Off by default: the car without a body digit is identified
 # by a person from its best-angle photo attached to every lap, which is both
 # faster (plate OCR was the slowest stage) and more reliable.

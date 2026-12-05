@@ -51,6 +51,7 @@ from config import (
     CAR_NUMBER_ENABLED, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF,
     CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES,
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
+    CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
 )
 from db import upsert_car, record_lap, update_track_plate, get_car_lap_summary, utcnow
@@ -361,6 +362,27 @@ def _number_confirmed(number_voter: CarNumberVoter, track_id: int) -> bool:
     return num is not None and votes >= CAR_NUMBER_CONFIRM_VOTES
 
 
+def _number_attempt_allowed(track_meta: Dict[str, Any], box_h: int) -> bool:
+    """Attempt budget for reading a car's body number.
+
+    Each car gets CAR_NUMBER_MAX_ATTEMPTS reads. When they run out, the car
+    gets CAR_NUMBER_REOPEN_ATTEMPTS more every time it is seen clearly bigger
+    (CAR_NUMBER_REOPEN_GROWTH x) than at its largest read so far - so the
+    attempts spent while it was mid-distance never cost us its close-up view,
+    while a car without a digit still costs a bounded amount of OCR.
+    """
+    attempts = track_meta.get('num_attempts', 0)
+    budget = track_meta.get('num_budget', CAR_NUMBER_MAX_ATTEMPTS)
+    if attempts < budget:
+        return True
+    biggest = track_meta.get('num_max_h', 0)
+    if biggest and box_h >= biggest * CAR_NUMBER_REOPEN_GROWTH:
+        track_meta['num_budget'] = attempts + CAR_NUMBER_REOPEN_ATTEMPTS
+        track_meta['num_reopened'] = track_meta.get('num_reopened', 0) + 1
+        return True
+    return False
+
+
 def _read_target_number(
     recognizer, crop: np.ndarray, targets: Optional[set]
 ) -> Tuple[Optional[str], float]:
@@ -393,22 +415,22 @@ def _maybe_sample_plate(
     far car every PLATE_READ_EVERY_N_FRAMES frames and caps attempts per track,
     so OCR time is spent only on cars that are not identified yet.
     """
+    bbox = det['bbox']
+    x1, y1, x2, y2 = map(int, bbox)
+    box_h = y2 - y1
+    if box_h < PLATE_MIN_BBOX_HEIGHT:
+        return
+
     want_number = (
         CAR_NUMBER_ENABLED
         and not _number_confirmed(number_voter, det['track_id'])
         and number_voter.votes_total(det['track_id']) < CAR_NUMBER_MAX_SAMPLES
-        and track_meta.get('num_attempts', 0) < CAR_NUMBER_MAX_ATTEMPTS
+        and _number_attempt_allowed(track_meta, box_h)
     )
     want_plate = PLATE_OCR_ENABLED and track_meta['plate_samples'] < PLATE_MAX_SAMPLES_PER_TRACK
     if not (want_number or want_plate):
         return
     if not recognizer.available:
-        return
-
-    bbox = det['bbox']
-    x1, y1, x2, y2 = map(int, bbox)
-    box_h = y2 - y1
-    if box_h < PLATE_MIN_BBOX_HEIGHT:
         return
 
     # Adaptive cadence: when the car is close (large box = readable text),
@@ -427,6 +449,7 @@ def _maybe_sample_plate(
 
     if want_number:
         track_meta['num_attempts'] = track_meta.get('num_attempts', 0) + 1
+        track_meta['num_max_h'] = max(track_meta.get('num_max_h', 0), box_h)
         num, nconf = _read_target_number(recognizer, crop, targets)
         if num:
             number_voter.add(track_id, num, nconf, quality=quality)
