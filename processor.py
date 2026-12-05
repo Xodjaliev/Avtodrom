@@ -163,6 +163,10 @@ def stream_video_frames(
         logger.info(f"Stream complete: {processed_count} frames processed")
 
 
+class ProcessingCancelled(Exception):
+    """Raised inside process_video when the user stopped the job from the UI."""
+
+
 # ============ Detection & Tracking ============
 
 def build_tracker_config(out_dir: Optional[Path] = None) -> str:
@@ -588,6 +592,7 @@ def process_video(
     discontinuities: Optional[List[float]] = None,
     target_numbers: Optional[List[str]] = None,
     max_seconds: Optional[float] = None,
+    control_check: Optional[Callable[[], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """
     Process a video to detect and count laps - streaming, constant memory.
@@ -610,6 +615,9 @@ def process_video(
             A body-number reading outside this list is dropped as a misread.
             None / empty = accept any number.
         max_seconds: stop after this much video (benchmarks / quick tests).
+        control_check: polled about once a second; returns None, "pause" or
+            "cancel". "pause" holds processing (state kept in memory) until
+            the flag clears; "cancel" raises ProcessingCancelled.
 
     Returns a dict:
         status, total_tracks, total_laps, laps (list),
@@ -739,6 +747,28 @@ def process_video(
     next_discontinuity = 0
     segment_id = 0
 
+    last_control_t = 0.0
+
+    def _honor_control() -> None:
+        """Pause / stop requested from the UI. Polled at most once a second."""
+        nonlocal last_control_t
+        if control_check is None:
+            return
+        now = time.time()
+        if now - last_control_t < 1.0:
+            return
+        last_control_t = now
+        action = control_check()
+        if action == "pause":
+            logger.info("Paused from the UI - waiting for resume or stop...")
+            paused_at = time.time()
+            while action == "pause":
+                time.sleep(1.0)
+                action = control_check()
+            logger.info(f"Pause ended after {time.time() - paused_at:.0f} s")
+        if action == "cancel":
+            raise ProcessingCancelled("stopped by user")
+
     logger.info("Processing frames from video stream...")
     try:
         for frame_info in stream_video_frames(
@@ -749,6 +779,7 @@ def process_video(
             timestamp_sec = frame_info['timestamp_sec']
             if max_seconds is not None and timestamp_sec > max_seconds:
                 break
+            _honor_control()
             expected_total = frame_info.get('expected_total', 0)
             processed_frames = frame_idx + 1
             expected_total_final = expected_total
@@ -1033,6 +1064,9 @@ def process_video(
                     f"Processed {frame_idx} frames, {len(track_data)} tracks, "
                     f"{len(lap_records)} laps"
                 )
+    except ProcessingCancelled:
+        logger.info("Processing stopped by the user")
+        raise
     except Exception as e:
         logger.error(f"Error during streaming processing: {e}")
         raise

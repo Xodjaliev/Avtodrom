@@ -107,6 +107,10 @@ jobs = Table(
     Column("unpaired_finish", Integer),
     # Body numbers of the cars that matter for this job ("1,3"); NULL = any.
     Column("car_numbers", Text),
+    # Human name of the job shown in the UI instead of the job id.
+    Column("title", String(200)),
+    # Control request from the UI to the running worker: NULL | "pause" | "cancel".
+    Column("control", String(16)),
     # Multi-part recordings: JSON {"parts": [...], "analyzing": bool} while the
     # job is being assembled from several DVR files (see utils/video_parts.py).
     Column("parts_json", Text),
@@ -284,6 +288,48 @@ def set_job_lines(
                 fdir=finish_dir,
             )
         )
+
+
+def set_job_title(job_id: str, title: Optional[str]) -> None:
+    """Rename a job (None / empty = no name, the UI falls back to the file name)."""
+    title = (title or "").strip()[:200] or None
+    with engine.begin() as conn:
+        conn.execute(update(jobs).where(jobs.c.job_id == job_id).values(title=title))
+
+
+def set_job_control(job_id: str, control: Optional[str], status: Optional[str] = None,
+                    only_if_status: Optional[Tuple[str, ...]] = None) -> bool:
+    """Set the UI->worker control flag (and optionally the status) atomically.
+
+    only_if_status: change nothing unless the job is currently in one of these
+    statuses (guards against racing the worker). Returns True if a row changed.
+    """
+    values: Dict[str, Any] = {"control": control}
+    if status is not None:
+        values["status"] = status
+        if status == "cancelled":
+            values["finished_at"] = utcnow()
+    stmt = update(jobs).where(jobs.c.job_id == job_id)
+    if only_if_status:
+        stmt = stmt.where(jobs.c.status.in_(only_if_status))
+    with engine.begin() as conn:
+        return (conn.execute(stmt.values(**values)).rowcount or 0) > 0
+
+
+def get_job_control(job_id: str) -> Optional[str]:
+    """The pending control request for a job ("pause" / "cancel") or None."""
+    with engine.begin() as conn:
+        row = conn.execute(select(jobs.c.control).where(jobs.c.job_id == job_id)).first()
+    return row[0] if row else None
+
+
+def delete_job(job_id: str) -> int:
+    """Remove a job and its laps from the DB. Returns the number of laps removed.
+    Files on disk are the caller's business (see web.app._delete_job_files)."""
+    with engine.begin() as conn:
+        n = conn.execute(delete(laps).where(laps.c.job_id == job_id)).rowcount or 0
+        conn.execute(delete(jobs).where(jobs.c.job_id == job_id))
+    return n
 
 
 def set_job_car_numbers(job_id: str, numbers: Optional[str]) -> None:

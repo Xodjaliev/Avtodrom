@@ -57,7 +57,7 @@ The app counts laps of cars on a driving-school track from CCTV recordings.
 # macOS
 ./run_worker.sh        # needs Redis; Postgres per DATABASE_URL in .env
 ./run_web.sh           # http://localhost:8000
-venv/bin/python -m pytest -q                 # whole suite, ~10 s (163 tests)
+venv/bin/python -m pytest -q                 # whole suite, ~10 s
 venv/bin/python -m pytest -q -m "not slow"   # without the tests that import torch
 venv/bin/python tools/bench.py VIDEO --seconds 60 [--imgsz 640,960,1280]
 

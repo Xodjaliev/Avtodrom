@@ -13,8 +13,33 @@
     'completed': 'Готово',
     'failed': 'Ошибка',
     'pending': 'Ожидание',
+    'paused': 'Пауза',
+    'cancelled': 'Остановлена',
   } -%}
   <span class="badge s-{{ status }}">{{ labels.get(status, status) }}</span>
+{%- endmacro %}
+
+{# Job name: the user's title, else the file name. #}
+{% macro job_name(j) -%}
+  {%- if j.title -%}{{ j.title }}{%- else -%}{{ j.original_filename or j.job_id }}{%- endif -%}
+{%- endmacro %}
+
+{# Pause / resume / stop buttons for a running job. next = page to return to. #}
+{% macro job_controls(j, next, compact=false) -%}
+  {%- if j.status == 'processing' -%}
+  <form method="post" action="/jobs/{{ j.job_id }}/pause" class="inline-form"><input type="hidden" name="next" value="{{ next }}"><button class="btn small" title="Пауза: обработка встанет на месте и продолжится с того же кадра" aria-label="Пауза">⏸{% if not compact %}<span class="btn-label">&nbsp;Пауза</span>{% endif %}</button></form>
+  {%- elif j.status == 'paused' -%}
+  <form method="post" action="/jobs/{{ j.job_id }}/resume" class="inline-form"><input type="hidden" name="next" value="{{ next }}"><button class="btn small primary" title="Продолжить с того же места" aria-label="Продолжить">▶{% if not compact %}<span class="btn-label">&nbsp;Продолжить</span>{% endif %}</button></form>
+  {%- endif -%}
+  {%- if j.status in ('queued','downloaded','processing','paused') -%}
+  <form method="post" action="/jobs/{{ j.job_id }}/stop" class="inline-form" onsubmit="return confirm('Остановить обработку полностью? Уже посчитанные круги этого запуска будут сброшены. Запустить заново можно потом через «Пересчитать».')"><input type="hidden" name="next" value="{{ next }}"><button class="btn small danger" title="Стоп: остановить обработку полностью" aria-label="Стоп">■{% if not compact %}<span class="btn-label">&nbsp;Стоп</span>{% endif %}</button></form>
+  {%- endif -%}
+{%- endmacro %}
+
+{% macro delete_button(j, label=true) -%}
+  {%- if j.status not in ('queued','downloaded','processing','paused','assembling') -%}
+  <form method="post" action="/jobs/{{ j.job_id }}/delete" class="inline-form" onsubmit="return confirm('Удалить задачу «{{ job_name(j) | replace("'", "") }}»? Будут удалены её круги, фото и загруженное видео. Файл, указанный путём на сервере, не удаляется.')"><button class="btn small danger" title="Удалить задачу из истории" aria-label="Удалить задачу">🗑{% if label %}<span class="btn-label">&nbsp;Удалить</span>{% endif %}</button></form>
+  {%- endif -%}
 {%- endmacro %}
 
 {% macro parts_ru(n) -%}

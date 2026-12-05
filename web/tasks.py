@@ -25,7 +25,7 @@ from config import (
 from db import (
     ensure_tables, get_job, update_job_status, set_progress, delete_laps_for_job,
     set_job_parts, get_job_parts, set_job_video_path,
-    mutate_job_parts, utcnow, set_job_self_check,
+    mutate_job_parts, utcnow, set_job_self_check, get_job_control, set_job_control,
 )
 # processor (torch + ultralytics) is imported lazily in run_processing_job:
 # assembly / clock-analysis jobs and the web tests don't need it, and the
@@ -362,7 +362,7 @@ def run_assemble_job(job_id: str) -> dict:
 
 def run_processing_job(job_id: str) -> dict:
     """Entry point enqueued by the web app. Processes one video end-to-end."""
-    from processor import process_video
+    from processor import process_video, ProcessingCancelled
 
     ensure_tables()
     logger, log_path = _setup_job_logger(job_id)
@@ -371,6 +371,11 @@ def run_processing_job(job_id: str) -> dict:
     job = get_job(job_id)
     if not job:
         raise RuntimeError(f"Job {job_id} not found in DB")
+    # Stopped from the UI while it was still waiting in the queue.
+    if job.get("control") == "cancel" or job.get("status") == "cancelled":
+        logger.info(f"Job {job_id} was stopped before it started - skipping")
+        set_job_control(job_id, None)
+        return {"status": "cancelled"}
 
     try:
         video_path = _resolve_source_to_local(job, logger)
@@ -436,7 +441,11 @@ def run_processing_job(job_id: str) -> dict:
             finish_direction=finish_dir,
             discontinuities=discontinuities,
             target_numbers=target_numbers,
+            control_check=lambda: get_job_control(job_id),
         )
+        # Stop pressed during the final reconciliation (after the frame loop).
+        if get_job_control(job_id) == "cancel":
+            raise ProcessingCancelled("stopped by user")
 
         set_job_self_check(job_id, result.get("unpaired_start"), result.get("unpaired_finish"))
         update_job_status(
@@ -488,6 +497,15 @@ def run_processing_job(job_id: str) -> dict:
 
         _cleanup_old_artifacts(logger)
         return result
+
+    except ProcessingCancelled:
+        # Partial results of a stopped run would look like a finished report.
+        wiped = delete_laps_for_job(job_id)
+        set_job_self_check(job_id, None, None)
+        set_job_control(job_id, None, status="cancelled")
+        set_progress(job_id, percent=0.0, frames_done=0, frames_total=0, total_laps=0, total_tracks=0)
+        logger.info(f"=== Web job {job_id} stopped by the user ({wiped} partial lap(s) discarded) ===")
+        return {"status": "cancelled"}
 
     except Exception as e:
         err = str(e)

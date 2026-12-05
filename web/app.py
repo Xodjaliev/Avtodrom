@@ -37,12 +37,13 @@ from config import (
     AUTH_ENABLED, AUTH_COOKIE_NAME, AUTH_COOKIE_SECURE, REMEMBER_DAYS,
     TIMESTAMP_OCR_ENABLED, TIMESTAMP_OCR_REGION, CAMERA_TIMEZONE,
     VIDEO_PART_GAP_TOLERANCE_SEC, VIDEO_PART_OVERLAP_TOLERANCE_SEC,
-    TARGET_CAR_NUMBERS, parse_car_numbers,
+    TARGET_CAR_NUMBERS, parse_car_numbers, LOGS_DIR, DEBUG_VIDEO_DIR,
 )
 from db import (
     ensure_tables, create_web_job, list_jobs, get_job, set_job_lines,
     get_lap_report, update_job_status, set_job_parts, get_job_parts,
     claim_job_for_assembly, mutate_job_parts, set_job_car_numbers, last_car_numbers,
+    set_job_title, set_job_control, delete_job, delete_laps_for_job,
 )
 from utils.video_parts import (
     compute_boundary_issues, compute_chain, dt_to_epoch, extract_frame_for_lines,
@@ -161,7 +162,9 @@ def _enqueue_job(job_id: str):
     """Queue full video processing (status -> queued first: the inline-thread
     fallback may otherwise finish a state transition we would then overwrite)."""
     update_job_status(job_id=job_id, status="queued")
-    return _enqueue_task("web.tasks.run_processing_job", job_id, timeout=24 * 3600)
+    set_job_control(job_id, None)  # a stop/pause from an earlier run must not leak in
+    # Generous timeout: a paused job keeps counting against it.
+    return _enqueue_task("web.tasks.run_processing_job", job_id, timeout=7 * 24 * 3600)
 
 
 # --------------------------------------------------------------------------- #
@@ -658,6 +661,22 @@ async def upload(
     file: Optional[List[UploadFile]] = File(None),
     server_path: Optional[str] = Form(None),
     url: Optional[str] = Form(None),
+    title: Optional[str] = Form(None),
+):
+    """Create a job from an upload / server path / URL, with an optional name."""
+    job_id = _gen_job_id()
+    response = await _upload_impl(job_id, mode, file, server_path, url)
+    if title and title.strip() and get_job(job_id):
+        await run_in_threadpool(set_job_title, job_id, title)
+    return response
+
+
+async def _upload_impl(
+    job_id: str,
+    mode: str,
+    file: Optional[List[UploadFile]],
+    server_path: Optional[str],
+    url: Optional[str],
 ):
     """
     Ingest a video three ways:
@@ -666,7 +685,6 @@ async def upload(
       - server_path: a file OR A FOLDER OF PARTS already on the server/NAS
       - url:         http(s) link or Google Drive (downloaded by the worker)
     """
-    job_id = _gen_job_id()
 
     if mode == "file":
         files = [f for f in (file or []) if f is not None and f.filename]
@@ -711,9 +729,11 @@ async def upload(
     if mode == "server_path":
         if not ALLOW_SERVER_PATH:
             raise HTTPException(403, "Server-path ingestion is disabled")
+        # Windows Explorer's "Copy as path" wraps the path in quotes.
+        server_path = (server_path or "").strip().strip('"').strip("'").strip()
         if not server_path:
             raise HTTPException(400, "No path provided")
-        src = Path(server_path)
+        src = Path(server_path).expanduser()
         if not _server_path_allowed(server_path):
             raise HTTPException(403, "Path outside of allowed video directories")
 
@@ -831,7 +851,7 @@ def start(
         raise HTTPException(404, "Job not found")
     # Guard against double-submit / re-enqueue while a run is already active
     # (a second run would race the first one on the same job).
-    if job["status"] in ("queued", "downloaded", "processing"):
+    if job["status"] in ("queued", "downloaded", "processing", "paused"):
         return RedirectResponse(f"/jobs/{job_id}", status_code=303)
     # Parts not assembled into a single video yet -> back to the editor.
     if job["status"] in ("parts", "assembling") or (
@@ -844,6 +864,105 @@ def start(
     set_job_car_numbers(job_id, ",".join(numbers))
     _enqueue_job(job_id)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Job management: name, pause / resume / stop, delete
+# --------------------------------------------------------------------------- #
+
+_RUNNING = ("queued", "downloaded", "processing", "paused")
+
+
+def _back(nxt: str, job_id: str) -> RedirectResponse:
+    """Return to the page the button was pressed on (list or job page)."""
+    return RedirectResponse(_safe_next(nxt) if nxt else f"/jobs/{job_id}", status_code=303)
+
+
+@app.post("/jobs/{job_id}/rename")
+def rename_job(job_id: str, title: str = Form("")):
+    if not get_job(job_id):
+        raise HTTPException(404, "Job not found")
+    set_job_title(job_id, title)
+    return RedirectResponse(f"/jobs/{job_id}", status_code=303)
+
+
+@app.post("/jobs/{job_id}/pause")
+def pause_job(job_id: str, next: str = Form("")):
+    """Hold a running job; the worker keeps its state and waits for resume."""
+    if not get_job(job_id):
+        raise HTTPException(404, "Job not found")
+    set_job_control(job_id, "pause", status="paused", only_if_status=("processing",))
+    return _back(next, job_id)
+
+
+@app.post("/jobs/{job_id}/resume")
+def resume_job(job_id: str, next: str = Form("")):
+    if not get_job(job_id):
+        raise HTTPException(404, "Job not found")
+    set_job_control(job_id, None, status="processing", only_if_status=("paused",))
+    return _back(next, job_id)
+
+
+@app.post("/jobs/{job_id}/stop")
+def stop_job(job_id: str, next: str = Form("")):
+    """Stop for good. The worker notices within a second and discards partial
+    laps; a job no worker is running (left over after a crash) is closed here."""
+    if not get_job(job_id):
+        raise HTTPException(404, "Job not found")
+    if set_job_control(job_id, "cancel", status="cancelled", only_if_status=_RUNNING + ("pending",)):
+        delete_laps_for_job(job_id)
+    return _back(next, job_id)
+
+
+def _delete_job_files(job: dict) -> int:
+    """Delete everything this app stored for a job. Only files inside our own
+    data folders are touched - a video given by server path is never deleted."""
+    job_id = job["job_id"]
+    removed = 0
+
+    def _rm(p: Path) -> None:
+        nonlocal removed
+        try:
+            if p.is_file():
+                p.unlink()
+                removed += 1
+        except OSError as e:
+            logger.warning("could not delete %s: %s", p, e)
+
+    for folder in (EVIDENCE_DIR, FRAMES_DIR):
+        for p in Path(folder).glob(f"{job_id}_*"):
+            _rm(p)
+    _rm(Path(FRAMES_DIR) / f"{job_id}.jpg")
+    _rm(Path(LOGS_DIR) / f"{job_id}.log")
+    _rm(Path(DEBUG_VIDEO_DIR) / f"{job_id}.mp4")
+    videos = Path(VIDEOS_DIR).resolve()
+    vp = job.get("video_path")
+    if vp:
+        p = Path(vp).resolve()
+        if videos in p.parents:
+            _rm(p)
+    parts_dir = Path(VIDEOS_DIR) / f"{job_id}_parts"
+    if parts_dir.is_dir():
+        for p in parts_dir.iterdir():
+            _rm(p)
+        try:
+            parts_dir.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
+@app.post("/jobs/{job_id}/delete")
+def delete_job_route(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        return RedirectResponse("/", status_code=303)
+    if job["status"] in _RUNNING + ("assembling",):
+        raise HTTPException(409, "Сначала остановите обработку задачи")
+    files = _delete_job_files(job)
+    laps_n = delete_job(job_id)
+    logger.info("job %s deleted (%d laps, %d files)", job_id, laps_n, files)
+    return RedirectResponse("/", status_code=303)
 
 
 # --------------------------------------------------------------------------- #
@@ -1038,12 +1157,13 @@ async def parts_add(
                 except Exception as e:
                     raise HTTPException(400, f"{uf.filename}: не удалось прочитать видео ({e})")
 
+        server_path = (server_path or "").strip().strip('"').strip("'").strip()
         if server_path:
             if not ALLOW_SERVER_PATH:
                 raise HTTPException(403, "Server-path ingestion is disabled")
             if not _server_path_allowed(server_path):
                 raise HTTPException(403, "Path outside of allowed video directories")
-            src = Path(server_path)
+            src = Path(server_path).expanduser()
 
             def _find_candidates() -> List[Path]:
                 if src.is_dir():

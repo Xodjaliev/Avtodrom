@@ -112,7 +112,9 @@ function formatBytes(b) {
     if (mode === "server_path") {
       const inp = form.querySelector('input[name="server_path"]');
       const err = document.getElementById("server-path-err");
-      if (!inp || !inp.value.trim().startsWith("/")) {
+      // Absolute path: /unix, ~/home, C:\ or C:/ (Windows), \\server\share (network).
+      const pathVal = inp ? inp.value.trim().replace(/^["']+|["']+$/g, "") : "";
+      if (!inp || !/^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(pathVal)) {
         e.preventDefault();
         if (err) err.hidden = false;
         return;

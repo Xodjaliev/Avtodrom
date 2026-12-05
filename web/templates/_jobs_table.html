@@ -1,4 +1,4 @@
-{% from "_macros.html" import status_badge, laps_ru %}
+{% from "_macros.html" import status_badge, laps_ru, job_name, job_controls, delete_button %}
 {% if not jobs %}
   <div class="empty">
     <span class="e-ico">🏁</span>
@@ -8,18 +8,20 @@
 <table class="grid">
   <thead>
     <tr>
-      <th>Задача</th><th class="hide-sm">Файл</th><th>Статус</th>
+      <th>Задача</th><th>Статус</th>
       <th>Прогресс</th><th>Результат</th><th><span class="vh">Действия</span></th>
     </tr>
   </thead>
   <tbody>
   {% for j in jobs %}
     <tr>
-      <td><code>{{ j.job_id }}</code></td>
-      <td class="ellipsis hide-sm" title="{{ j.original_filename or '' }}">{{ j.original_filename or '—' }}</td>
+      <td class="job-name-cell">
+        <a class="job-name" href="/jobs/{{ j.job_id }}" title="{{ job_name(j) }}{% if not j.title %} — название можно задать на странице задачи{% endif %}">{{ job_name(j) }}</a>
+        <div class="caption ellipsis">{% if j.title and j.original_filename %}{{ j.original_filename }} · {% endif %}<code>{{ j.job_id }}</code></div>
+      </td>
       <td>{{ status_badge(j.status) }}</td>
       <td>
-        {% if j.status in ('processing','queued','downloaded','assembling') %}
+        {% if j.status in ('processing','queued','downloaded','assembling','paused') %}
           <div class="progress">
             <div class="bar"><div class="bar-fill" style="width: {{ j.progress_percent or 0 }}%"></div></div>
             <span class="pct">{{ (j.progress_percent or 0) | round(0) | int }}%</span>
@@ -29,7 +31,8 @@
       <td class="t-num">
         {% if j.status == 'completed' %}<b>{{ laps_ru(j.total_laps) }}</b> <span class="muted">· маш.: {{ j.total_tracks or 0 }}</span>{% else %}<span class="muted">—</span>{% endif %}
       </td>
-      <td>
+      <td class="row-actions">
+        {{ job_controls(j, '/', compact=true) }}
         {% if j.status == 'created' %}
           <a class="btn small primary" href="/jobs/{{ j.job_id }}/configure">Настроить</a>
         {% elif j.status == 'parts' %}
@@ -39,6 +42,7 @@
         {% else %}
           <a class="btn small" href="/jobs/{{ j.job_id }}">Открыть</a>
         {% endif %}
+        {{ delete_button(j, label=false) }}
       </td>
     </tr>
   {% endfor %}

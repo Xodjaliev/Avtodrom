@@ -28,8 +28,8 @@
     {% if allow_server_path %}
     <div class="pane hidden" data-pane="server_path">
       <label>Абсолютный путь к видео на сервере / NAS</label>
-      <input type="text" name="server_path" placeholder="/data/cam1/2026-05-26_full_day.mp4">
-      <p class="field-err" id="server-path-err" hidden>Укажите абсолютный путь на сервере (начинается с /).</p>
+      <input type="text" name="server_path" placeholder="D:\video\запись.mp4  или  /data/cam1/запись.mp4">
+      <p class="field-err" id="server-path-err" hidden>Укажите полный путь к файлу или папке: например D:\video\запись.mp4 (Windows) или /data/cam1/запись.mp4.</p>
       <p class="hint">Файл не копируется через браузер — обрабатывается на месте. Можно указать <b>папку с частями</b> — они будут склеены по времени. Идеально для огромных записей.</p>
     </div>
     {% endif %}
@@ -40,6 +40,9 @@
       <p class="field-err" id="url-err" hidden>Укажите прямую ссылку на видео (начинается с http:// или https://).</p>
       <p class="hint">Файл скачает воркер. Для Google Drive нужен настроенный rclone.</p>
     </div>
+
+    <label for="job-title">Название задачи <span class="muted">(необязательно)</span></label>
+    <input type="text" name="title" id="job-title" maxlength="200" placeholder="например: Камера 06, 1 декабря, утро">
 
     <div class="bar big" id="upload-progress" hidden><div class="bar-fill" style="width:0%"></div></div>
     <p class="hint" id="upload-progress-text" hidden></p>

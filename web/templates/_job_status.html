@@ -1,4 +1,4 @@
-{% from "_macros.html" import status_badge, laps_ru %}
+{% from "_macros.html" import status_badge, laps_ru, job_controls %}
 {% if job.status in ('created',) %}
   <div class="empty">
     <span class="e-ico" aria-hidden="true">🎬</span>
@@ -18,7 +18,7 @@
   <p class="muted">Части склеиваются в одну запись по цепочке времени.
     <a href="/jobs/{{ job.job_id }}/assemble">Следить на странице сборки</a>.</p>
 
-{% elif job.status in ('queued','downloaded','processing') %}
+{% elif job.status in ('queued','downloaded','processing','paused') %}
   <div class="progress-head" data-pct="{{ job.progress_percent or 0 }}">
     {{ status_badge(job.status) }}
     <span class="progress-pct">{{ job.progress_percent or 0 }}%</span>
@@ -30,9 +30,21 @@
   <p class="hint">
     {% if job.status == 'queued' %}Ожидает свободного обработчика…
     {% elif job.status == 'downloaded' %}Видео получено — начинаем распознавание…
-    {% else %}Идёт распознавание номеров и подсчёт кругов.{% endif %}
-    Можно закрыть страницу — обработка идёт в фоне.
+    {% elif job.status == 'paused' %}<b>На паузе.</b> Обработка стоит на текущем кадре и продолжится с него же. Пока задача на паузе, обработчик занят ею — следующие задачи ждут.
+    {% else %}Идёт распознавание и подсчёт кругов.{% endif %}
+    {% if job.status != 'paused' %}Можно закрыть страницу — обработка идёт в фоне.{% endif %}
   </p>
+  <div class="actions">{{ job_controls(job, '/jobs/' ~ job.job_id) }}</div>
+
+{% elif job.status == 'cancelled' %}
+  <span id="job-final" hidden></span>
+  <h2>Обработка остановлена</h2>
+  <p>{{ status_badge(job.status) }}</p>
+  <p class="muted">Вы остановили обработку, результаты этого запуска сброшены. Запустить заново можно с теми же или новыми линиями.</p>
+  <div class="actions">
+    {% if video_available %}<a class="btn primary" href="/jobs/{{ job.job_id }}/configure">Запустить заново</a>{% endif %}
+    <a class="btn" href="/">К списку задач</a>
+  </div>
 
 {% elif job.status == 'failed' %}
   <span id="job-final" hidden></span>
