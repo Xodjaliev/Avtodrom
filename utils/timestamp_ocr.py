@@ -21,6 +21,10 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _TIME_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?")
+# EasyOCR often drops the colons of the overlay clock on a bright background
+# ("10:29:16" -> "10 29 16" / "10 44.16"). Accept other separators, but only
+# for a full HH?MM?SS so a stray pair of numbers is not taken for a time.
+_TIME_LOOSE_RE = re.compile(r"(?<!\d)(\d{1,2})[\s:.,;]+(\d{2})[\s:.,;]+(\d{2})(?!\d)")
 _DATE_RE = re.compile(r"(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,4})")
 
 
@@ -45,18 +49,21 @@ def parse_datetime(text: str, date_order: str = "auto") -> Optional[datetime]:
         return None
     text = text.replace("O", "0").replace("o", "0")  # common OCR slip in digits
 
-    tm = _TIME_RE.search(text)
+    dm = _DATE_RE.search(text)
+    if not dm:
+        return None
+    a, b, c = int(dm.group(1)), int(dm.group(2)), int(dm.group(3))
+
+    # Look for the time only outside the date, so "12.01.2026" can never be
+    # read as the time 12:01:20 by the looser pattern.
+    rest = text[:dm.start()] + " " + text[dm.end():]
+    tm = _TIME_RE.search(rest) or _TIME_LOOSE_RE.search(rest)
     if not tm:
         return None
     hh, mm = int(tm.group(1)), int(tm.group(2))
     ss = int(tm.group(3)) if tm.group(3) else 0
     if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
         return None
-
-    dm = _DATE_RE.search(text)
-    if not dm:
-        return None
-    a, b, c = int(dm.group(1)), int(dm.group(2)), int(dm.group(3))
 
     # The configured order wins when the date is ambiguous (05-06 = May 6 or
     # June 5). When it gives an IMPOSSIBLE date (05-29 read as day 5, month 29)
