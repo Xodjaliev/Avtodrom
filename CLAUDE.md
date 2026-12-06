@@ -45,8 +45,16 @@ The app counts laps of cars on a driving-school track from CCTV recordings.
   later.
 - **Misreads:** OCR sees all digits. A digit outside the list is dropped as a misread. Never
   restrict the OCR alphabet to the target digits: that would turn a 7 into a 1.
-- **Car without a digit:** there is one such car. Plate OCR is OFF (`PLATE_OCR_ENABLED=false`).
-  The user identifies it from the best-angle photo attached to every lap (`laps.photo_path`).
+- **The truck:** besides №1 and №3 there is exactly ONE more vehicle, a truck without a digit
+  (decided 2026-12-06).
+  - YOLO's class (truck/bus vs car) is voted over all frames of a track. A track without a
+    digit that is mostly truck/bus is labelled `TRUCK_LABEL` («Грузовая») and gets its own
+    report group.
+  - Other digit-less cars go to «БЕЗ ЦИФРЫ».
+  - Plate OCR is OFF (`PLATE_OCR_ENABLED=false`).
+  - Every lap carries the best-angle photo (`laps.photo_path`), so the user can check it.
+  - Risk: a small truck or van may be classed as a car on many frames, and then it lands in
+    «БЕЗ ЦИФРЫ». Check this on the first real test.
 - **OCR budget:** reading a car's number stops after `CAR_NUMBER_CONFIRM_VOTES` matching reads.
   A car gets `CAR_NUMBER_MAX_ATTEMPTS` reads, plus `CAR_NUMBER_REOPEN_ATTEMPTS` more each time it
   is seen 1.25x bigger than at its largest read, so its close-up is never skipped.

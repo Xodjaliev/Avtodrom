@@ -706,7 +706,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
     report's statistical ones ("outlier", "ident_weak"). Also returns the
     session real-time window and how many laps need a look.
     """
-    from config import MIN_PLATE_CONFIDENCE
+    from config import MIN_PLATE_CONFIDENCE, TRUCK_LABEL
     from identity import FLAG_TEXT, duration_outliers
 
     rows = get_laps_by_job(job_id)
@@ -724,7 +724,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         g["confidence"] = max(g["confidence"], plate_conf)
         flags = _parse_flags(lap.get("flags"))
         # A plate (not a school-car body number) read below the trust threshold.
-        if plate != "UNKNOWN" and not plate.startswith("№") \
+        if plate != "UNKNOWN" and not plate.startswith("№") and plate != TRUCK_LABEL \
                 and plate_conf < MIN_PLATE_CONFIDENCE and "ident_weak" not in flags:
             flags.append("ident_weak")
         # Real clock when the CCTV time was read; otherwise the video offset -
@@ -804,6 +804,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         "session_start": _fmt_clock(job.get("session_start_clock")) if job else None,
         "session_end": _fmt_clock(job.get("session_end_clock")) if job else None,
         "car_numbers": (job.get("car_numbers") or "") if job else "",
+        "truck_label": TRUCK_LABEL,
     }
 
 

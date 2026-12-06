@@ -231,6 +231,17 @@ DETECTION_CONFIDENCE = float(os.getenv("DETECTION_CONFIDENCE", 0.35))
 # COCO classes for vehicles: 2=car, 3=motorcycle, 5=bus, 7=truck
 VEHICLE_CLASSES = [2, 3, 5, 7]
 
+# The track has one truck without a body digit. A car without a digit whose
+# frames YOLO mostly classified as truck (or bus - a big truck is sometimes
+# taken for one) is labelled TRUCK_LABEL and gets its own group in the report.
+TRUCK_GROUP_ENABLED = os.getenv("TRUCK_GROUP_ENABLED", "true").lower() in ("1", "true", "yes")
+TRUCK_LABEL = os.getenv("TRUCK_LABEL", "Грузовая")
+TRUCK_CLASSES = (5, 7)
+# Share of the car's detections (confidence-weighted) that must say truck/bus.
+TRUCK_MIN_SHARE = float(os.getenv("TRUCK_MIN_SHARE", 0.5))
+# Fewer detections than this is too little evidence to call it a truck.
+TRUCK_MIN_FRAMES = int(os.getenv("TRUCK_MIN_FRAMES", 5))
+
 # ============ Tracking ============
 
 # Maximum distance (pixels) between detections to associate with same track

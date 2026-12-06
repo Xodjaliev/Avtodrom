@@ -53,6 +53,7 @@ from config import (
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
+    TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
 )
 from db import upsert_car, record_lap, update_track_plate, get_car_lap_summary, utcnow
 from utils.plate_ocr import get_recognizer, PlateVoter, CarNumberVoter
@@ -551,6 +552,24 @@ def _track_identity(
     return None, 0.0, "none"
 
 
+def _vehicle_type_identity(meta: Dict[str, Any]) -> Tuple[Optional[str], float]:
+    """(TRUCK_LABEL, share) if most of this car's detections say truck/bus.
+
+    YOLO decides the class per frame and may flip on single frames, so the
+    whole track votes (weighted by detection confidence).
+    """
+    if not TRUCK_GROUP_ENABLED:
+        return None, 0.0
+    votes = meta.get('cls_votes') or {}
+    total = sum(votes.values())
+    if not total or meta.get('cls_frames', 0) < TRUCK_MIN_FRAMES:
+        return None, 0.0
+    share = sum(w for c, w in votes.items() if c in TRUCK_CLASSES) / total
+    if share >= TRUCK_MIN_SHARE:
+        return TRUCK_LABEL, float(share)
+    return None, 0.0
+
+
 def _lap_flags(meta: Dict[str, Any], ev: Dict[str, Any], det_conf: float) -> List[str]:
     """Quality flags for one lap, so the report can mark laps worth a look."""
     flags: List[str] = []
@@ -897,6 +916,12 @@ def process_video(
                 meta['last_timestamp'] = timestamp_sec
                 meta['last_seen_frame'] = frame_idx
                 meta['max_conf'] = max(meta['max_conf'], det['confidence'])
+                # Vehicle type vote (car / truck / bus...) for the truck group.
+                cls_votes = meta.setdefault('cls_votes', {})
+                cid_cls = det.get('class_id')
+                if cid_cls is not None:
+                    cls_votes[cid_cls] = cls_votes.get(cid_cls, 0.0) + float(det['confidence'])
+                    meta['cls_frames'] = meta.get('cls_frames', 0) + 1
                 # Low-score boxes keep the track alive, but only a track that was
                 # detected confidently at least once may produce laps.
                 eligible = meta['max_conf'] >= DETECTION_CONFIDENCE
@@ -1172,6 +1197,12 @@ def process_video(
             plate, conf, source = info["identity"], info["conf"], info["source"]
         else:
             plate, conf, source = _track_identity(track_id, voter, number_voter)
+        if plate is None:
+            # No body digit: the track's only truck gets its own group.
+            plate, conf = _vehicle_type_identity(track_data.get(track_id, {}))
+            source = "type"
+            if plate is not None:
+                logger.info(f"Track {track_id} identified as {plate} by vehicle type ({conf:.0%} of frames)")
         if plate is None:
             continue
         if source == "plate" and conf < MIN_PLATE_CONFIDENCE:
