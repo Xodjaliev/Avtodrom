@@ -49,6 +49,19 @@ function formatBytes(b) {
   const label = document.getElementById("dz-file");
   if (!dz || !input) return;
   const VIDEO_RE = /\.(mp4|avi|mkv|mov|webm|m4v|flv|wmv)$/i;
+  // macOS leaves "._name.mp4" companions (4 KB, no video) on flash drives:
+  // they look like videos by name, so drop them before anything else sees them.
+  const isMacJunk = (f) => f.name.startsWith("._");
+  let skippedJunk = 0;
+  const dropJunk = (list) => {
+    const all = [...list];
+    const keep = all.filter((f) => !isMacJunk(f));
+    skippedJunk = all.length - keep.length;
+    if (!skippedJunk) return list;
+    const dt = new DataTransfer();
+    keep.forEach((f) => dt.items.add(f));
+    return dt.files;
+  };
   const show = () => {
     if (!input.files || !input.files.length) return;
     label.classList.remove("dz-err");
@@ -62,12 +75,19 @@ function formatBytes(b) {
         " · " + names + (files.length > 3 ? "…" : "") +
         " — будут склеены по времени";
     }
+    if (skippedJunk) {
+      label.textContent += " (пропущено служебных файлов Mac «._…»: " + skippedJunk + ")";
+    }
   };
   dz.addEventListener("click", () => input.click());
   dz.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); }
   });
-  input.addEventListener("change", show);
+  input.addEventListener("change", () => {
+    const clean = dropJunk(input.files);
+    if (clean !== input.files) input.files = clean;
+    show();
+  });
   ["dragenter", "dragover"].forEach((ev) =>
     dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); })
   );
@@ -76,13 +96,15 @@ function formatBytes(b) {
   );
   dz.addEventListener("drop", (e) => {
     if (e.dataTransfer && e.dataTransfer.files.length) {
-      const bad = [...e.dataTransfer.files].find((f) => !VIDEO_RE.test(f.name));
+      const dropped = dropJunk(e.dataTransfer.files);
+      const bad = [...dropped].find((f) => !VIDEO_RE.test(f.name));
       if (bad) {
         label.classList.add("dz-err");
         label.textContent = "«" + bad.name + "» не похож на видео. Поддерживаются MP4, AVI, MKV, MOV, WEBM.";
         return;
       }
-      input.files = e.dataTransfer.files;
+      if (!dropped.length) return;
+      input.files = dropped;
       show();
     }
   });

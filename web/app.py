@@ -86,6 +86,13 @@ except OSError:
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".m4v", ".flv", ".wmv"}
 
 
+def _is_mac_junk(name: str) -> bool:
+    """macOS 'AppleDouble' companions (._clip.mp4, 4 KB, no video inside) that a Mac
+    leaves on flash drives. They look like videos by extension, so skip them, or
+    one of them aborts a whole multi-part upload with an ffprobe error."""
+    return Path(name).name.startswith("._")
+
+
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     """Render a branded error page for browser requests; JSON for API/fragments."""
@@ -222,6 +229,8 @@ def _is_video_file(path: Path) -> bool:
     path like /etc/passwd (or a .mp4 symlink pointing at it) could be read
     through the site - especially with login disabled.
     """
+    if _is_mac_junk(path.name):
+        return False
     try:
         real = path.resolve()
     except OSError:
@@ -687,7 +696,8 @@ async def _upload_impl(
     """
 
     if mode == "file":
-        files = [f for f in (file or []) if f is not None and f.filename]
+        files = [f for f in (file or []) if f is not None and f.filename
+                 and not _is_mac_junk(f.filename)]
         if not files:
             raise HTTPException(400, "No file provided")
 
@@ -1137,7 +1147,8 @@ async def parts_add(
     added: List[dict] = []
     saved: List[Path] = []
     try:
-        files = [f for f in (file or []) if f is not None and f.filename]
+        files = [f for f in (file or []) if f is not None and f.filename
+                 and not _is_mac_junk(f.filename)]
         if files:
             parts_dir = Path(VIDEOS_DIR) / f"{job_id}_parts"
             parts_dir.mkdir(parents=True, exist_ok=True)
