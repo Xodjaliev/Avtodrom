@@ -37,6 +37,8 @@ psycopg2-binary>=2.9.0
 
 # Configuration
 python-dotenv>=1.0.0
+# Time zones (CAMERA_TIMEZONE=Asia/Samarkand): Windows has no system tz database
+tzdata>=2024.1; sys_platform == "win32"
 
 # Testing
 pytest>=7.0.0
