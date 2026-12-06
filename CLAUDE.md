@@ -48,9 +48,57 @@ The app counts laps of cars on a driving-school track from CCTV recordings.
 - **Car without a digit:** there is one such car. Plate OCR is OFF (`PLATE_OCR_ENABLED=false`).
   The user identifies it from the best-angle photo attached to every lap (`laps.photo_path`).
 - **OCR budget:** reading a car's number stops after `CAR_NUMBER_CONFIRM_VOTES` matching reads.
+  A car gets `CAR_NUMBER_MAX_ATTEMPTS` reads, plus `CAR_NUMBER_REOPEN_ATTEMPTS` more each time it
+  is seen 1.25x bigger than at its largest read, so its close-up is never skipped.
 - **Lap counting does not depend on OCR.** OCR only labels whose lap it is.
 - **Speed vs accuracy:** never trade detection or tracking quality (model, FPS, lines) for
   speed. Cut OCR work instead.
+
+## Web UI features
+- **Jobs:** each job has an optional name (`jobs.title`), set on upload or on the job page.
+- **Pause / stop:** done via `jobs.control` (`pause` / `cancel`). The worker polls it about
+  once a second (`process_video(control_check=...)`). Pause holds state in memory. Stop
+  discards the partial laps.
+- **Delete:** removes the job, its laps and photos, and the uploaded video copy. A video given
+  by server path is never deleted.
+- **Report:** №1, №3 and «БЕЗ ЦИФРЫ», with a photo thumbnail per lap, self-check «Без пары»,
+  flags «⚠ проверить» and a CSV export.
+
+## Installing on the Predator (Windows): what Claude should do there
+1. **Prerequisites the user installs:** Python 3.13 (64-bit), Git, the NVIDIA driver,
+   PostgreSQL (with a password for the `postgres` user), Memurai Developer (Redis) and ffmpeg.
+   `winget` works for Python, Git and ffmpeg. Check them with `py -3.13 --version`,
+   `nvidia-smi`, `ffmpeg -version`, and ports 5432 / 6379.
+2. **Run `setup_windows.bat`** (it runs `setup_windows.ps1`). The script:
+   - creates the venv;
+   - installs CUDA torch 2.9.1 from the cu128 index, then `requirements.lock.txt` (and falls
+     back to `requirements.txt` if that fails);
+   - writes `.env` from the Predator preset;
+   - creates the `avtodrom` DB;
+   - downloads the models and checks CUDA.
+
+   It is re-runnable.
+3. **The script is interactive.** It asks for the PostgreSQL password and for the website
+   login. These are the user's passwords: let the USER type them in a terminal (e.g. run the
+   script in the user's terminal tab). Never type, read back or echo their passwords. If the
+   script cannot run interactively, do the steps by hand and let the user put the passwords
+   into `.env` themselves.
+4. **Verify:**
+   - `venv\Scripts\python -c "import torch; print(torch.cuda.is_available())"` prints True;
+   - the test suite passes (`venv\Scripts\python -m pytest -q`);
+   - `run_worker.bat` + `run_web.bat` start, and http://localhost:8000 opens.
+5. **Then the real test:**
+   - first, `tools/bench.py` on a real recording with `--imgsz 640,960,1280`, and also
+     compare `YOLO_MODEL=yolov8m.pt` against `yolo11m.pt` by running bench twice with a
+     different `.env` value;
+   - then process a 10-15 min clip whose laps the user counted by hand;
+   - compare the counts per car, the «Без пары» number and the photos.
+
+   Report the results plainly.
+
+**Windows parts never executed yet:** `setup_windows.ps1`, the `.bat` launchers that parse
+`.env`, the CUDA install, Memurai, and whether the pinned `lapx` wheel installs on Windows.
+Expect small first-run fixes there, then fix them in the repo.
 
 ## Run and test
 ```
@@ -88,4 +136,6 @@ the real DB.
 - **Ideas offered but not done:**
   - pair orphaned START/FINISH crossings of the same identity into laps;
   - an evaluation tool against a manual ground truth;
-  - `setup_windows.ps1` to automate the Windows install.
+  - a `--models` option for `tools/bench.py`;
+  - fine-tuning YOLO on frames of the user's own cars, in case the digits are often not
+    visible (decide after the first real test).
