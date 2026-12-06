@@ -61,6 +61,12 @@ The app counts laps of cars on a driving-school track from CCTV recordings.
 - **Lap counting does not depend on OCR.** OCR only labels whose lap it is.
 - **Speed vs accuracy:** never trade detection or tracking quality (model, FPS, lines) for
   speed. Cut OCR work instead.
+- **Idle skip** (`utils/idle_gate.py`, `IDLE_SKIP_ENABLED`):
+  - YOLO is skipped only after 5 s with no pixel motion AND with no car mid-lap;
+  - any motion wakes it on the same frame, and a YOLO probe runs every 2 s while idle;
+  - the clock area is masked out of the motion check;
+  - the log line «Idle skip: ...» shows how much was skipped;
+  - on the first Predator test, process one clip with and without it: the laps must match.
 
 ## Web UI features
 - **Jobs:** each job has an optional name (`jobs.title`), set on upload or on the job page.

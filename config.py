@@ -242,6 +242,22 @@ TRUCK_MIN_SHARE = float(os.getenv("TRUCK_MIN_SHARE", 0.5))
 # Fewer detections than this is too little evidence to call it a truck.
 TRUCK_MIN_FRAMES = int(os.getenv("TRUCK_MIN_FRAMES", 5))
 
+# ============ Skipping empty stretches (no motion -> no YOLO) ============
+# See utils/idle_gate.py. YOLO is skipped only after IDLE_AFTER_SEC seconds
+# without any motion AND with no car in the middle of a lap; any motion wakes
+# it on that very frame, and YOLO still checks every IDLE_PROBE_SEC seconds.
+IDLE_SKIP_ENABLED = os.getenv("IDLE_SKIP_ENABLED", "true").lower() in ("1", "true", "yes")
+IDLE_AFTER_SEC = float(os.getenv("IDLE_AFTER_SEC", 5))
+IDLE_PROBE_SEC = float(os.getenv("IDLE_PROBE_SEC", 2))
+# Motion = at least MOTION_MIN_PIXELS pixels of a 320-px-wide grey copy changed
+# by more than MOTION_PIXEL_DELTA (0-255). Lower = more sensitive.
+MOTION_PIXEL_DELTA = int(os.getenv("MOTION_PIXEL_DELTA", 25))
+MOTION_MIN_PIXELS = int(os.getenv("MOTION_MIN_PIXELS", 12))
+# Area ignored by the motion check (fractions x1,y1,x2,y2): the camera clock.
+# Defaults to the clock search area (TIMESTAMP_OCR_REGION).
+_im = os.getenv("IDLE_MASK_REGION", "")
+IDLE_MASK_REGION = tuple(float(x) for x in _im.split(",")) if _im.strip() else None
+
 # ============ Tracking ============
 
 # Maximum distance (pixels) between detections to associate with same track

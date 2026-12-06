@@ -54,7 +54,10 @@ from config import (
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
     TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
+    IDLE_SKIP_ENABLED, IDLE_AFTER_SEC, IDLE_PROBE_SEC, MOTION_PIXEL_DELTA, MOTION_MIN_PIXELS,
+    IDLE_MASK_REGION,
 )
+from utils.idle_gate import IdleGate
 from db import upsert_car, record_lap, update_track_plate, get_car_lap_summary, utcnow
 from utils.plate_ocr import get_recognizer, PlateVoter, CarNumberVoter
 from utils.device import resolve_device
@@ -760,6 +763,13 @@ def process_video(
     voter = PlateVoter()
     number_voter = CarNumberVoter()
 
+    # Skip YOLO on empty stretches of the recording (see utils/idle_gate.py).
+    idle_gate = IdleGate(
+        after_sec=IDLE_AFTER_SEC, probe_sec=IDLE_PROBE_SEC,
+        mask_region=IDLE_MASK_REGION or TIMESTAMP_OCR_REGION,
+        pixel_delta=MOTION_PIXEL_DELTA, min_pixels=MOTION_MIN_PIXELS,
+    ) if IDLE_SKIP_ENABLED else None
+
     # Raw tracker ids -> canonical car ids (survive tracker id switches).
     stitcher = TrackStitcher(
         max_gap_sec=TRACK_REASSOC_SECONDS,
@@ -858,10 +868,19 @@ def process_video(
             if two_line:
                 counter.sweep_timeouts(timestamp_sec)
 
+            # Empty track and no car mid-lap: skip the YOLO pass on this frame.
+            if idle_gate is not None:
+                busy = two_line and counter.open_laps() > 0
+                if not idle_gate.should_detect(frame, timestamp_sec, busy=busy):
+                    _report_progress(frame_idx, expected_total, len(lap_records), len(track_data))
+                    continue
+
             detections = detect_and_track_with_yolo(
                 frame, model, device=device, imgsz=YOLO_IMGSZ, half=YOLO_HALF,
                 tracker=tracker_cfg, conf=TRACK_CONF,
             )
+            if idle_gate is not None:
+                idle_gate.observe([d['bbox'] for d in detections], timestamp_sec)
             if segment_id:
                 namespace = segment_id * 1_000_000
                 for det in detections:
@@ -1232,6 +1251,13 @@ def process_video(
                 rec['plate_confidence'] = conf
                 rec['car_id'] = car_id
     logger.info(f"Reconciled plates for {reconciled} track(s)")
+
+    if idle_gate is not None and idle_gate.frames_seen:
+        logger.info(
+            f"Idle skip: YOLO skipped on {idle_gate.frames_skipped} of {idle_gate.frames_seen} "
+            f"frames ({idle_gate.frames_skipped / idle_gate.frames_seen:.0%}) - "
+            f"{idle_gate.quiet_periods} quiet period(s) without motion"
+        )
 
     if clock.rejected_readings:
         logger.info(

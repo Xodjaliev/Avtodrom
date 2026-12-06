@@ -54,20 +54,21 @@ def _run_one_car(tmp_path, monkeypatch, class_id, number=None):
     import processor
     path = tmp_path / "v.avi"
     wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 120))
-    for _ in range(300):                                   # 30 s of video
-        wr.write(np.full((120, 160, 3), 90, np.uint8))
+    for i in range(300):                                   # 30 s of video
+        img = np.full((120, 160, 3), 90, np.uint8)
+        y = int(10 + (i / 10.0) * 3.5)                     # crosses 40 at ~8.6 s, 80 at ~20 s
+        if y <= 115:
+            img[max(0, y - 20):y, 60:100] = 255            # the car really is in the picture
+        wr.write(img)
     wr.release()
 
-    state = {"n": 0}
-
     def fake_detect(frame, model, **kw):
-        t = state["n"] / processor.FPS_FOR_PROCESSING        # seconds
-        state["n"] += 1
-        y = 10 + t * 3.5                                     # crosses 40 at ~8.6 s, 80 at ~20 s
-        if y > 115:
+        # "YOLO": the bright rectangle drawn into the video.
+        ys, xs = np.nonzero(frame[:, :, 0] > 200)
+        if len(ys) < 20:
             return []
-        return [{"bbox": [60.0, y - 20, 100.0, y], "confidence": 0.9,
-                 "class_id": class_id, "track_id": 1}]
+        return [{"bbox": [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)],
+                 "confidence": 0.9, "class_id": class_id, "track_id": 1}]
 
     rec = _NoDigits()
     if number:
