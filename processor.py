@@ -48,7 +48,7 @@ from config import (
     IDENTITY_MERGE_ENABLED,
     TRACKER_TYPE, TRACKER_REID, TRACK_CONF, TRACK_NEW_THRESH, TRACK_BUFFER_SEC,
     TRACK_MATCH_THRESH, AGNOSTIC_NMS,
-    CAR_NUMBER_ENABLED, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF,
+    CAR_NUMBER_ENABLED, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF, NUMBER_OCR_ASYNC,
     CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES,
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
@@ -89,7 +89,77 @@ def get_device() -> str:
 
 # ============ Video Streaming ============
 
+# Frames decoded ahead of the analysis loop. One 2560x1440 frame is ~11 MB,
+# so 16 frames cost ~180 MB of RAM - and keep the GPU fed while the CPU
+# decodes the next frames in parallel.
+PREFETCH_FRAMES = 16
+
+
 def stream_video_frames(
+    video_path: str,
+    target_fps: float = None,
+    logger: Optional[logging.Logger] = None,
+    prefetch: int = PREFETCH_FRAMES,
+) -> Generator[Dict[str, Any], None, None]:
+    """Like _decode_frames, but decodes in a background thread.
+
+    Video decoding (CPU) used to alternate with YOLO/OCR (GPU), so each one
+    sat idle while the other worked. OpenCV releases the GIL while decoding,
+    so a reader thread runs truly in parallel with the analysis loop.
+    The order of frames and their contents are exactly the same.
+    """
+    if not prefetch or prefetch <= 0:
+        yield from _decode_frames(video_path, target_fps, logger)
+        return
+
+    import queue
+    import threading
+
+    q: "queue.Queue" = queue.Queue(maxsize=prefetch)
+    stop = threading.Event()
+    _END = object()
+
+    def _put(item) -> bool:
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _reader() -> None:
+        try:
+            for info in _decode_frames(video_path, target_fps, logger):
+                if not _put(info):
+                    return
+            _put(_END)
+        except BaseException as e:  # hand the error to the consumer
+            _put(e)
+
+    t = threading.Thread(target=_reader, name="frame-reader", daemon=True)
+    t.start()
+    try:
+        while True:
+            item = q.get()
+            if item is _END:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        # Consumer finished early (max_seconds, stop button, error): let the
+        # reader exit and release the video file.
+        stop.set()
+        try:
+            while True:
+                q.get_nowait()
+        except queue.Empty:
+            pass
+        t.join(timeout=5)
+
+
+def _decode_frames(
     video_path: str,
     target_fps: float = None,
     logger: Optional[logging.Logger] = None
@@ -401,6 +471,54 @@ def _read_target_number(
     return num, conf
 
 
+class AsyncNumberReader:
+    """Reads body numbers in a background thread.
+
+    Reading a number (EasyOCR) used to stop the whole loop: YOLO for the next
+    frame waited for it, so on a busy track the GPU sat mostly idle. Now the
+    main loop hands the car crop over and goes on; results are added to the
+    voter in the main thread (drain), in the order they were asked for.
+    Every read that used to happen still happens - when the queue is full the
+    loop waits for the oldest read instead of skipping one.
+    """
+
+    def __init__(self, recognizer, number_voter: CarNumberVoter,
+                 targets: Optional[set], max_in_flight: int = 4):
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+        self.recognizer = recognizer
+        self.number_voter = number_voter
+        self.targets = targets
+        self.max_in_flight = max(1, max_in_flight)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="number-ocr")
+        self._pending = deque()  # (track_id, future, quality)
+
+    def submit(self, track_id: int, crop: np.ndarray, quality: float) -> None:
+        self.drain()
+        while len(self._pending) >= self.max_in_flight:
+            self._apply(*self._pending.popleft())
+        fut = self._pool.submit(_read_target_number, self.recognizer, crop.copy(), self.targets)
+        self._pending.append((track_id, fut, quality))
+
+    def _apply(self, track_id: int, fut, quality: float) -> None:
+        try:
+            num, conf = fut.result()
+        except Exception as e:  # never let one bad read stop the job
+            logging.getLogger(__name__).debug("Background number read failed: %s", e)
+            return
+        if num:
+            self.number_voter.add(track_id, num, conf, quality=quality)
+
+    def drain(self, wait: bool = False) -> None:
+        """Apply finished reads (all of them, waiting, when wait=True)."""
+        while self._pending and (wait or self._pending[0][1].done()):
+            self._apply(*self._pending.popleft())
+
+    def close(self) -> None:
+        self.drain(wait=True)
+        self._pool.shutdown(wait=True)
+
+
 def _maybe_sample_plate(
     recognizer,
     voter: PlateVoter,
@@ -410,6 +528,7 @@ def _maybe_sample_plate(
     track_meta: Dict[str, Any],
     frame_count: int,
     targets: Optional[set] = None,
+    async_reader: Optional[AsyncNumberReader] = None,
 ) -> None:
     """
     Throttled per-track identity read feeding the voters.
@@ -454,9 +573,12 @@ def _maybe_sample_plate(
     if want_number:
         track_meta['num_attempts'] = track_meta.get('num_attempts', 0) + 1
         track_meta['num_max_h'] = max(track_meta.get('num_max_h', 0), box_h)
-        num, nconf = _read_target_number(recognizer, crop, targets)
-        if num:
-            number_voter.add(track_id, num, nconf, quality=quality)
+        if async_reader is not None:
+            async_reader.submit(track_id, crop, quality)
+        else:
+            num, nconf = _read_target_number(recognizer, crop, targets)
+            if num:
+                number_voter.add(track_id, num, nconf, quality=quality)
 
     if want_plate:
         text, conf = recognizer.read(crop)
@@ -762,6 +884,11 @@ def process_video(
 
     voter = PlateVoter()
     number_voter = CarNumberVoter()
+    # Body numbers are read in parallel with YOLO (see AsyncNumberReader).
+    async_reader = (
+        AsyncNumberReader(recognizer, number_voter, targets)
+        if CAR_NUMBER_ENABLED and NUMBER_OCR_ASYNC else None
+    )
 
     # Skip YOLO on empty stretches of the recording (see utils/idle_gate.py).
     idle_gate = IdleGate(
@@ -951,7 +1078,7 @@ def process_video(
                     det_for_ocr = dict(det, track_id=track_id)
                     _maybe_sample_plate(
                         recognizer, voter, number_voter, frame, det_for_ocr, meta, frame_idx,
-                        targets=targets,
+                        targets=targets, async_reader=async_reader,
                     )
                     if CAR_PHOTO_ENABLED:
                         _update_best_photo(frame, det['bbox'], meta)
@@ -1011,6 +1138,10 @@ def process_video(
                     direct_plate, direct_conf = recognizer.read(vehicle_crop)
                     if direct_plate != "UNKNOWN":
                         voter.add(track_id, direct_plate, direct_conf)
+                # Background reads still running must count before the car's
+                # identity is decided for this lap.
+                if async_reader is not None:
+                    async_reader.drain(wait=True)
                 # One more body-number look at the crossing, unless the car is
                 # already identified (then it would be wasted time).
                 if CAR_NUMBER_ENABLED and not _number_confirmed(number_voter, track_id):
@@ -1138,6 +1269,9 @@ def process_video(
         logger.error(f"Error during streaming processing: {e}")
         raise
     finally:
+        # Finish the background number reads before the final reconciliation.
+        if async_reader is not None:
+            async_reader.close()
         if debug_writer is not None:
             debug_writer.release()
             logger.info(f"DEBUG_VIDEO saved: {debug_path}")

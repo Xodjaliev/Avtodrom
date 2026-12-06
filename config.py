@@ -164,6 +164,9 @@ CAR_NUMBER_REOPEN_GROWTH = float(os.getenv("CAR_NUMBER_REOPEN_GROWTH", 1.25))
 # License-plate OCR. Off by default: the car without a body digit is identified
 # by a person from its best-angle photo attached to every lap, which is both
 # faster (plate OCR was the slowest stage) and more reliable.
+# Read body numbers in a background thread, in parallel with YOLO
+# (same reads, just not waiting for each other). false = old serial mode.
+NUMBER_OCR_ASYNC = os.getenv("NUMBER_OCR_ASYNC", "true").lower() in ("1", "true", "yes")
 PLATE_OCR_ENABLED = os.getenv("PLATE_OCR_ENABLED", "false").lower() in ("1", "true", "yes")
 
 # Best-angle car photo attached to laps: the largest, sharpest view of the car

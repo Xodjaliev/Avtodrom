@@ -200,6 +200,9 @@ class PlateRecognizer:
         self._tesseract_ok = False
         self._init_lock = threading.Lock()
         self._initialized = False
+        # Body numbers are read in a background thread while the clock is
+        # read in the main one: one EasyOCR model, one caller at a time.
+        self._ocr_lock = threading.Lock()
 
     # -- backend selection ---------------------------------------------------
 
@@ -257,6 +260,10 @@ class PlateRecognizer:
         self._ensure_backend()
         return self.engine not in (None, "none")
 
+    def _readtext(self, img, **kwargs):
+        with self._ocr_lock:
+            return self._easyocr_reader.readtext(img, **kwargs)
+
     # -- public API ----------------------------------------------------------
 
     def read(self, vehicle_crop: np.ndarray) -> Tuple[str, float]:
@@ -308,7 +315,7 @@ class PlateRecognizer:
             h = vehicle_crop.shape[0]
             region = vehicle_crop[: max(1, int(h * 0.85)), :]
             img = self._upscale_for_ocr(region, target_min=160)
-            results = self._easyocr_reader.readtext(
+            results = self._readtext(
                 img, detail=1, paragraph=False, allowlist="0123456789"
             )
             img_h = float(img.shape[0])
@@ -334,7 +341,7 @@ class PlateRecognizer:
         self._ensure_backend()
         try:
             if self.engine == "easyocr":
-                parts = self._easyocr_reader.readtext(img, detail=0, paragraph=False)
+                parts = self._readtext(img, detail=0, paragraph=False)
                 return " ".join(parts)
             if self.engine == "tesseract":
                 import pytesseract
@@ -370,7 +377,7 @@ class PlateRecognizer:
         # EasyOCR detects and recognises text regions itself, so we can hand it
         # the whole (upscaled) region and let it find the plate.
         img = self._upscale_for_ocr(crop, target_min=160)
-        results = self._easyocr_reader.readtext(
+        results = self._readtext(
             img,
             detail=1,
             paragraph=False,

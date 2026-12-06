@@ -236,3 +236,32 @@ def test_car_without_digit_costs_bounded_attempts():
     growth_steps = int(np.log(1300 / 60) / np.log(processor.CAR_NUMBER_REOPEN_GROWTH)) + 1
     assert rec.number_calls <= processor.CAR_NUMBER_MAX_ATTEMPTS + growth_steps * processor.CAR_NUMBER_REOPEN_ATTEMPTS
     assert rec.number_calls < 200
+
+
+def test_frame_reader_thread_matches_direct_decode_and_stops_early(tmp_path):
+    """The background reader yields exactly the frames of the plain decoder and
+    shuts down when the consumer stops early (stop button, --seconds)."""
+    import threading
+    import processor
+    path = str(tmp_path / "v.avi")
+    wr = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), 20.0, (64, 48))
+    for i in range(60):
+        wr.write(np.full((48, 64, 3), i * 4, np.uint8))
+    wr.release()
+    direct = list(processor.stream_video_frames(path, target_fps=5, prefetch=0))
+    threaded = list(processor.stream_video_frames(path, target_fps=5, prefetch=2))
+    assert [f["original_frame_idx"] for f in threaded] == [f["original_frame_idx"] for f in direct]
+    for a, b in zip(direct, threaded):
+        assert np.array_equal(a["frame"], b["frame"])
+        assert a["timestamp_sec"] == b["timestamp_sec"]
+
+    gen = processor.stream_video_frames(path, target_fps=5, prefetch=2)
+    next(gen)
+    gen.close()
+    assert not any(t.name == "frame-reader" and t.is_alive() for t in threading.enumerate())
+
+
+def test_frame_reader_thread_passes_errors_on(tmp_path):
+    import processor
+    with pytest.raises(ValueError):
+        list(processor.stream_video_frames(str(tmp_path / "missing.mp4"), target_fps=5))
