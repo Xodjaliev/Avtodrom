@@ -178,6 +178,14 @@ venv/bin/uvicorn web.app:app --host 0.0.0.0 --port 8000
 
 ### Windows (PowerShell)
 
+**Быстрый путь:** установите Python 3.13, Git, драйвер NVIDIA, PostgreSQL, Memurai и ffmpeg,
+затем двойной щелчок по **`setup_windows.bat`**. Скрипт сам создаст окружение, поставит torch
+с CUDA и пакеты, создаст `.env` (спросит пароль PostgreSQL и нужен ли вход на сайт), создаст
+базу, скачает модели и проверит видеокарту. Запускать можно повторно — готовое пропускается.
+Дальше: `run_worker.bat` и `run_web.bat` (адрес и порт берутся из `.env`).
+
+Вручную (то же самое по шагам):
+
 ```powershell
 cd C:\path\to\AvtoDrom
 python -m venv venv
