@@ -4,9 +4,16 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 import processor
 from utils.plate_ocr import CarNumberVoter
+
+
+@pytest.fixture(autouse=True)
+def _side_scan_on(monkeypatch):
+    # These fakes answer through the side text scan (read_car_number).
+    monkeypatch.setattr(processor, "CAR_NUMBER_SIDE_SCAN", True)
 
 
 class _SlowRecognizer:

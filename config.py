@@ -173,6 +173,12 @@ REAR_DIGIT_MAX_REL = float(os.getenv("REAR_DIGIT_MAX_REL", 0.20))
 REAR_DIGIT_MIN_CONF = float(os.getenv("REAR_DIGIT_MIN_CONF", 0.7))
 REAR_DIGIT_EVERY_N_FRAMES = int(os.getenv("REAR_DIGIT_EVERY_N_FRAMES", 2))
 
+# Also look for the body number as text anywhere on the car (the old way: a big
+# number painted on the side). Off: the school cars' number is ONLY the trunk
+# digit; a look-alike car has the same side livery but no trunk digit, and
+# side stickers (phone numbers, logos) must never make a car "1" or "3".
+CAR_NUMBER_SIDE_SCAN = os.getenv("CAR_NUMBER_SIDE_SCAN", "false").lower() in ("1", "true", "yes")
+
 # A car leaves the camera between START and FINISH, so the two crossings land
 # on different tracks. After the run, a START and a later FINISH that were not
 # turned into a lap are joined when both tracks are the same car by body number

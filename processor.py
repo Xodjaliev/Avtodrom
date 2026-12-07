@@ -54,7 +54,7 @@ from config import (
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     REAR_DIGIT_ENABLED, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF,
-    REAR_DIGIT_EVERY_N_FRAMES,
+    REAR_DIGIT_EVERY_N_FRAMES, CAR_NUMBER_SIDE_SCAN,
     NUMBER_PAIRING_ENABLED, NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
     TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
@@ -476,18 +476,36 @@ def _read_target_number(
 ) -> Tuple[Optional[str], float]:
     """Body-number read accepting only the job's target digits.
 
-    First the lone trunk digit (seen from behind), then - unless full_scan is
-    False - the general text scan of the whole car (a big number on the side).
+    First the lone trunk digit (seen from behind), then - only when
+    CAR_NUMBER_SIDE_SCAN is on and full_scan is not False - the general text
+    scan of the whole car (a big number on the side).
     OCR still sees all digits (restricting its alphabet would force a 7 into a
     1); a digit outside the target list is treated as a misread and dropped.
     """
     num, conf = _read_rear_digit(recognizer, crop, targets)
-    if num or not full_scan:
+    if num or not full_scan or not CAR_NUMBER_SIDE_SCAN:
         return num, conf
     num, conf = recognizer.read_car_number(crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF)
     if num and targets and num not in targets:
         return None, 0.0
     return num, conf
+
+
+def _keep_digit_view(
+    views: Optional[Dict[int, Dict[str, Any]]], track_id: int, num: str, conf: float,
+    crop: Optional[np.ndarray], when: Any,
+) -> None:
+    """Remember the car view where its number was read (the most confident
+    read wins) - shown on its laps as proof of WHICH car it was."""
+    if views is None or crop is None or getattr(crop, "size", 0) == 0:
+        return
+    cur = views.get(track_id)
+    if cur is not None and (cur['num'] == num and cur['conf'] >= conf):
+        return
+    if cur is not None and cur['num'] != num and cur['conf'] >= conf:
+        return
+    ts, clock = when if isinstance(when, tuple) else (when, None)
+    views[track_id] = {'num': num, 'conf': float(conf), 'crop': crop.copy(), 'ts': ts, 'clock': clock}
 
 
 class AsyncNumberReader:
@@ -502,26 +520,30 @@ class AsyncNumberReader:
     """
 
     def __init__(self, recognizer, number_voter: CarNumberVoter,
-                 targets: Optional[set], max_in_flight: int = 4):
+                 targets: Optional[set], max_in_flight: int = 4,
+                 digit_views: Optional[Dict[int, Dict[str, Any]]] = None):
         from collections import deque
         from concurrent.futures import ThreadPoolExecutor
         self.recognizer = recognizer
         self.number_voter = number_voter
         self.targets = targets
+        self.digit_views = digit_views
         self.max_in_flight = max(1, max_in_flight)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="number-ocr")
-        self._pending = deque()  # (track_id, future, quality)
+        self._pending = deque()  # (track_id, future, quality, crop, when)
 
-    def submit(self, track_id: int, crop: np.ndarray, quality: float, full_scan: bool = True) -> None:
+    def submit(self, track_id: int, crop: np.ndarray, quality: float, full_scan: bool = True,
+               when: Any = None) -> None:
         self.drain()
         while len(self._pending) >= self.max_in_flight:
             self._apply(*self._pending.popleft())
+        crop = crop.copy()
         fut = self._pool.submit(
-            _read_target_number, self.recognizer, crop.copy(), self.targets, full_scan
+            _read_target_number, self.recognizer, crop, self.targets, full_scan
         )
-        self._pending.append((track_id, fut, quality))
+        self._pending.append((track_id, fut, quality, crop, when))
 
-    def _apply(self, track_id: int, fut, quality: float) -> None:
+    def _apply(self, track_id: int, fut, quality: float, crop=None, when=None) -> None:
         try:
             num, conf = fut.result()
         except Exception as e:  # never let one bad read stop the job
@@ -529,6 +551,7 @@ class AsyncNumberReader:
             return
         if num:
             self.number_voter.add(track_id, num, conf, quality=quality)
+            _keep_digit_view(self.digit_views, track_id, num, conf, crop, when)
 
     def drain(self, wait: bool = False) -> None:
         """Apply finished reads (all of them, waiting, when wait=True)."""
@@ -550,6 +573,8 @@ def _maybe_sample_plate(
     frame_count: int,
     targets: Optional[set] = None,
     async_reader: Optional[AsyncNumberReader] = None,
+    digit_views: Optional[Dict[int, Dict[str, Any]]] = None,
+    when: Any = None,
 ) -> None:
     """
     Throttled per-track identity read feeding the voters.
@@ -610,11 +635,12 @@ def _maybe_sample_plate(
         else:
             track_meta['rear_reads'] = track_meta.get('rear_reads', 0) + 1
         if async_reader is not None:
-            async_reader.submit(track_id, crop, quality, full_scan=want_number)
+            async_reader.submit(track_id, crop, quality, full_scan=want_number, when=when)
         else:
             num, nconf = _read_target_number(recognizer, crop, targets, full_scan=want_number)
             if num:
                 number_voter.add(track_id, num, nconf, quality=quality)
+                _keep_digit_view(digit_views, track_id, num, nconf, crop, when)
 
     if want_plate:
         text, conf = recognizer.read(crop)
@@ -759,6 +785,40 @@ def _pairing_identity(
     return label
 
 
+def _proof_image(
+    finish_img: Optional[np.ndarray],
+    start_view: Optional[Dict[str, Any]],
+    finish_view: Optional[Dict[str, Any]],
+    height: int = 420,
+) -> Optional[np.ndarray]:
+    """FINISH frame | trunk digit read on the START track | on the FINISH track."""
+    if finish_img is None or not (start_view or finish_view):
+        return None
+
+    def panel(img, lines):
+        s = height / max(1, img.shape[0])
+        img = cv2.resize(img, (max(1, int(img.shape[1] * s)), height),
+                         interpolation=cv2.INTER_CUBIC if s > 1 else cv2.INTER_AREA)
+        img = cv2.copyMakeBorder(img, 0, 0, 0, max(0, 300 - img.shape[1]), cv2.BORDER_CONSTANT)
+        for i, text in enumerate(lines):
+            y = 28 + i * 30
+            cv2.putText(img, text, (8, y), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, text, (8, y), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2, cv2.LINE_AA)
+        return img
+
+    def when(v):
+        return format_clock(v.get('clock')) or (
+            format_timestamp_hms(v['ts']) if v.get('ts') is not None else "")
+
+    panels = [panel(finish_img, [])]
+    for title, v in (("START car", start_view), ("FINISH car", finish_view)):
+        if v:
+            panels.append(panel(v['crop'], [title, f"#{v['num']} read {when(v)}"]))
+        else:
+            panels.append(panel(np.full((height, 300, 3), 40, np.uint8), [title, "digit not read"]))
+    return np.hstack(panels)
+
+
 def _pair_loose_crossings(
     job_id: str,
     counter: StartFinishCounter,
@@ -769,13 +829,17 @@ def _pair_loose_crossings(
     lap_records: List[Dict[str, Any]],
     notify_callback,
     logger: logging.Logger,
+    digit_views: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> int:
     """Turn loose START + FINISH of one car (by number / truck) into laps.
 
-    The lap is recorded on the FINISH track, with the FINISH screenshot taken
-    at the crossing and the best photo of either track. Screenshots and photos
-    kept for crossings that stayed loose are deleted. Returns laps added.
+    The lap is recorded on the FINISH track, with the best photo of either
+    track. Its screenshot is the FINISH frame plus - for a school car - the
+    two views where the trunk digit was read on the START track and on the
+    FINISH track, so anyone can check it was the same car. Screenshots and
+    photos kept for crossings that stayed loose are deleted. Returns laps added.
     """
+    digit_views = digit_views or {}
     tids = set(counter.loose_track_ids) | {lap['track_id'] for lap in counted_laps}
     identity_of = {}
     for tid in tids:
@@ -800,9 +864,17 @@ def _pair_loose_crossings(
                 f"{job_id}_track{tid}_lap{lap_number}_{time_hms.replace(':', '_').replace('.', '_')}.jpg"
             ))
             try:
-                os.replace(evidence_path, final)
+                proof = _proof_image(
+                    cv2.imread(evidence_path),
+                    digit_views.get(start['track_id']), digit_views.get(tid),
+                )
+                if proof is not None:
+                    cv2.imwrite(final, proof, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                    Path(evidence_path).unlink(missing_ok=True)
+                else:
+                    os.replace(evidence_path, final)
                 evidence_path = final
-            except OSError:
+            except (OSError, cv2.error):
                 pass
             used_evidence.add(evidence_path)
         photo = None
@@ -1055,9 +1127,11 @@ def process_video(
 
     voter = PlateVoter()
     number_voter = CarNumberVoter()
+    # track -> the car view where its body number was read (proof on the laps).
+    digit_views: Dict[int, Dict[str, Any]] = {}
     # Body numbers are read in parallel with YOLO (see AsyncNumberReader).
     async_reader = (
-        AsyncNumberReader(recognizer, number_voter, targets)
+        AsyncNumberReader(recognizer, number_voter, targets, digit_views=digit_views)
         if CAR_NUMBER_ENABLED and NUMBER_OCR_ASYNC else None
     )
 
@@ -1265,6 +1339,7 @@ def process_video(
                     _maybe_sample_plate(
                         recognizer, voter, number_voter, frame, det_for_ocr, meta, frame_idx,
                         targets=targets, async_reader=async_reader,
+                        digit_views=digit_views, when=(timestamp_sec, clock_dt),
                     )
                     if CAR_PHOTO_ENABLED:
                         _update_best_photo(frame, det['bbox'], meta)
@@ -1290,7 +1365,9 @@ def process_video(
                             cv2.imwrite(
                                 loose['evidence_path'],
                                 create_evidence_image(
-                                    frame, det['bbox'], format_timestamp_hms(loose['finish_sec']),
+                                    frame, det['bbox'],
+                                    format_clock(loose.get('finish_clock'))
+                                    or format_timestamp_hms(loose['finish_sec']),
                                     "?", track_id, None,
                                 ),
                                 [cv2.IMWRITE_JPEG_QUALITY, 90],
@@ -1355,6 +1432,8 @@ def process_video(
                     dnum, dnconf = _read_target_number(recognizer, vehicle_crop, targets)
                     if dnum:
                         number_voter.add(track_id, dnum, dnconf)
+                        _keep_digit_view(digit_views, track_id, dnum, dnconf, vehicle_crop,
+                                         (timestamp_sec, clock_dt))
 
                 # School car (body digit) wins over any plate reading.
                 ident, ident_conf, ident_src = _track_identity(track_id, voter, number_voter)
@@ -1503,13 +1582,22 @@ def process_video(
         unpaired_start = counter.unpaired_start + counter.open_laps()
         unpaired_finish = counter.unpaired_finish
 
+    # Which cars were recognised by the trunk digit, and when (proof frames).
+    for tid in sorted(digit_views):
+        v = digit_views[tid]
+        logger.info(
+            f"Track {tid}: trunk digit {v['num']} read at "
+            f"{format_clock(v.get('clock')) or format_timestamp_hms(v.get('ts') or 0.0)} "
+            f"(conf {v['conf']:.2f}, {number_voter.votes_total(tid)} read(s))"
+        )
+
     # Join a START and a FINISH of the same car that landed on different
     # tracks (the car leaves the camera between the lines).
     if pairing:
         counter.take_open_starts()
         joined = _pair_loose_crossings(
             job_id, counter, track_data, number_voter, counted_laps,
-            track_laps, lap_records, notify_callback, logger,
+            track_laps, lap_records, notify_callback, logger, digit_views=digit_views,
         )
         unpaired_start -= joined
         unpaired_finish -= joined

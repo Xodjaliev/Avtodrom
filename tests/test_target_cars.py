@@ -20,6 +20,13 @@ from db import (
 client = TestClient(web_app.app)
 
 
+@pytest.fixture(autouse=True)
+def _side_scan_on(monkeypatch):
+    # The number-reading fakes here answer through the side text scan.
+    import processor
+    monkeypatch.setattr(processor, "CAR_NUMBER_SIDE_SCAN", True)
+
+
 def _new_job(**kwargs):
     ensure_tables()
     job_id = f"tc{uuid.uuid4().hex[:10]}"

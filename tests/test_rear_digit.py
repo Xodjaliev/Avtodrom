@@ -110,11 +110,12 @@ def _det(h=130):
 
 
 @pytest.mark.slow
-def test_trunk_digit_is_still_read_after_the_attempts_ran_out():
+def test_trunk_digit_is_still_read_after_the_attempts_ran_out(monkeypatch):
     """Attempts are spent while the car stands side-on near the office; its
     back shows only as it drives away (smaller) - the cheap rear look must
     still happen then, and identify the car."""
     import processor
+    monkeypatch.setattr(processor, "CAR_NUMBER_SIDE_SCAN", True)
     frame = np.zeros((1440, 2560, 3), np.uint8)
     rec = _CountingRecognizer(rear=None)
     nv, meta = CarNumberVoter(), {"plate_samples": 0}
@@ -141,3 +142,40 @@ def test_rear_look_stops_once_identified():
         processor._maybe_sample_plate(rec, PlateVoter(), nv, frame, _det(), meta, i, {"1", "3"})
     assert rec.rear_reads == processor.CAR_NUMBER_CONFIRM_VOTES
     assert rec.full_scans == 0                              # the trunk digit answered first
+
+
+@pytest.mark.slow
+def test_side_stickers_are_never_read_by_default():
+    """A look-alike car has the same side livery but no trunk digit: only the
+    trunk digit may make a car "1" / "3"."""
+    import processor
+    assert processor.CAR_NUMBER_SIDE_SCAN is False
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    rec = _CountingRecognizer(rear=None)
+    nv, meta = CarNumberVoter(), {"plate_samples": 0}
+    for i in range(100):
+        processor._maybe_sample_plate(rec, PlateVoter(), nv, frame, _det(), meta, i, {"1", "3"})
+    assert rec.full_scans == 0 and nv.votes_total(5) == 0
+
+
+@pytest.mark.slow
+def test_view_where_the_digit_was_read_is_kept():
+    import processor
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    frame[100:210, 100:300] = 200
+    rec = _CountingRecognizer(rear="1")
+    nv, meta, views = CarNumberVoter(), {"plate_samples": 0}, {}
+    processor._maybe_sample_plate(rec, PlateVoter(), nv, frame, _det(h=110), meta, 0, {"1", "3"},
+                                  digit_views=views, when=(12.5, None))
+    assert views[5]["num"] == "1" and views[5]["ts"] == 12.5
+    assert views[5]["crop"].shape[:2] == (110, 200)
+
+
+def test_proof_image_puts_both_digit_views_next_to_the_finish():
+    import processor
+    fin = np.zeros((300, 640, 3), np.uint8)
+    view = {"num": "1", "conf": 0.9, "crop": np.full((110, 240, 3), 200, np.uint8),
+            "ts": 5.0, "clock": None}
+    img = processor._proof_image(fin, view, view, height=420)
+    assert img.shape[0] == 420 and img.shape[1] > 640 * 1.4 + 2 * 300
+    assert processor._proof_image(fin, None, None) is None   # truck: plain screenshot
