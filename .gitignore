@@ -27,3 +27,4 @@ processor_old.py.backup
 
 # ---- OS ----
 .DS_Store
+*.engine

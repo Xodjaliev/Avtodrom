@@ -391,6 +391,10 @@ YOLO_HALF = os.getenv("YOLO_HALF", "true").lower() in ("1", "true", "yes")
 # resize was ~7 of the ~25 ms per frame. OCR crops still come from the full frame.
 YOLO_PRESCALE = os.getenv("YOLO_PRESCALE", "true").lower() in ("1", "true", "yes")
 
+# Use the TensorRT build of the model (tools/build_trt.py) when one exists for
+# the video's frame size: the same network, 2-3x faster on an NVIDIA GPU.
+YOLO_TENSORRT = os.getenv("YOLO_TENSORRT", "true").lower() in ("1", "true", "yes")
+
 # How often the pipeline reports progress to the DB (seconds).
 PROGRESS_UPDATE_INTERVAL = float(os.getenv("PROGRESS_UPDATE_INTERVAL", 3.0))
 

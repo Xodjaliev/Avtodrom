@@ -54,7 +54,7 @@ from config import (
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     REAR_DIGIT_ENABLED, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF,
-    REAR_DIGIT_EVERY_N_FRAMES, CAR_NUMBER_SIDE_SCAN, YOLO_PRESCALE,
+    REAR_DIGIT_EVERY_N_FRAMES, CAR_NUMBER_SIDE_SCAN, YOLO_PRESCALE, YOLO_TENSORRT,
     NUMBER_PAIRING_ENABLED, NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
     TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
@@ -76,6 +76,7 @@ from identity import TrackStitcher, merge_identities, pair_by_identity
 
 # Lazy model loading
 _model = None
+_engines: Dict[str, YOLO] = {}
 
 
 def get_model() -> YOLO:
@@ -84,6 +85,39 @@ def get_model() -> YOLO:
     if _model is None:
         _model = YOLO(YOLO_MODEL)
     return _model
+
+
+def trt_input_shape(frame_w: int, frame_h: int, imgsz: int) -> Tuple[int, int]:
+    """(h, w) YOLO actually sees for this frame: long side imgsz, the other
+    side rounded up to the network stride (2560x1440 at 960 -> 544x960)."""
+    scale = imgsz / float(max(frame_w, frame_h))
+    h, w = frame_h * scale, frame_w * scale
+    return int(np.ceil(h / 32.0) * 32), int(np.ceil(w / 32.0) * 32)
+
+
+def trt_engine_path(model_path: str, h: int, w: int) -> Path:
+    """Where tools/build_trt.py puts the engine for this model and input size."""
+    p = Path(model_path)
+    return p.with_name(f"{p.stem}_{h}x{w}_fp16.engine")
+
+
+def get_model_for(frame_w: int, frame_h: int, device: str, logger=None) -> Tuple[YOLO, Any]:
+    """(model, imgsz) for a video of this size: the TensorRT engine when one
+    was built for exactly this input (2-3x faster), else the normal model."""
+    if YOLO_TENSORRT and str(device).startswith("cuda") and frame_w and frame_h:
+        h, w = trt_input_shape(frame_w, frame_h, YOLO_IMGSZ)
+        path = trt_engine_path(YOLO_MODEL, h, w)
+        if path.exists():
+            try:
+                if str(path) not in _engines:
+                    _engines[str(path)] = YOLO(str(path), task="detect")
+                if logger:
+                    logger.info(f"YOLO: TensorRT engine {path.name} (input {w}x{h})")
+                return _engines[str(path)], [h, w]
+            except Exception as e:  # missing/old TensorRT: the normal model still works
+                if logger:
+                    logger.warning(f"TensorRT engine {path.name} not usable ({e}); using {YOLO_MODEL}")
+    return get_model(), YOLO_IMGSZ
 
 
 def get_device() -> str:
@@ -1066,7 +1100,11 @@ def process_video(
     logger.info(f"Starting STREAMING video processing: {video_path}")
     logger.info(f"Model: {YOLO_MODEL}, FPS: {FPS_FOR_PROCESSING}, device: {device}, imgsz: {YOLO_IMGSZ}")
 
-    model = get_model()
+    _probe = cv2.VideoCapture(str(video_path))
+    _vw = int(_probe.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    _vh = int(_probe.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    _probe.release()
+    model, yolo_imgsz = get_model_for(_vw, _vh, device, logger)
     # The model is cached per process. Under rq SimpleWorker (run_worker.sh,
     # Windows) one process runs job after job, and model.track(persist=True)
     # would carry the previous video's tracks into this one.
@@ -1288,7 +1326,7 @@ def process_video(
                     continue
 
             detections = detect_and_track_with_yolo(
-                frame, model, device=device, imgsz=YOLO_IMGSZ, half=YOLO_HALF,
+                frame, model, device=device, imgsz=yolo_imgsz, half=YOLO_HALF,
                 tracker=tracker_cfg, conf=TRACK_CONF,
                 yolo_frame=frame_info.get('yolo_frame'),
                 yolo_scale=frame_info.get('yolo_scale', 1.0),
