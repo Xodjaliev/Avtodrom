@@ -93,17 +93,50 @@ def test_report_shows_photos_and_digitless_group():
     _lap(job_id, 2, 1, 130, None, photo=f"/data/evidence/{job_id}_car2.jpg")
     report = get_lap_report(job_id)
     assert report["car_numbers"] == "1,3"
-    by_plate = {c["plate"]: c for c in report["cars"]}
-    assert by_plate["№1"]["rows"][0]["photo"] == f"{job_id}_car1.jpg"
-    assert by_plate["UNKNOWN"]["rows"][0]["photo"] == f"{job_id}_car2.jpg"
+    assert [c["plate"] for c in report["cars"]] == ["№1"]
+    assert report["cars"][0]["rows"][0]["photo"] == f"{job_id}_car1.jpg"
+    assert [c["plate"] for c in report["other_cars"]] == ["UNKNOWN"]
+    assert report["other_cars"][0]["rows"][0]["photo"] == f"{job_id}_car2.jpg"
 
-    update_job_status(job_id, "completed", total_laps=2)
+    update_job_status(job_id, "completed", total_laps=1)
     page = client.get(f"/jobs/{job_id}/status").text
-    assert "БЕЗ ЦИФРЫ" in page
+    assert "БЕЗ ЦИФРЫ" in page and "Прочие машины" in page
+    assert page.index("№1") < page.index("Прочие машины") < page.index("БЕЗ ЦИФРЫ")
     assert f'src="/evidence/{job_id}_car2.jpg"' in page
     csv_text = client.get(f"/jobs/{job_id}/report.csv").text
-    assert csv_text.splitlines()[0] == "car,lap,start,finish,lap_time,photo"
+    assert csv_text.splitlines()[0] == "car,lap,start,finish,lap_time,photo,group"
     assert f"{job_id}_car1.jpg" in csv_text
+    assert csv_text.splitlines()[2].endswith(",other")
+
+
+def test_other_vehicles_stay_out_of_the_totals():
+    """Only the job's own cars (body number or the truck) are counted; any
+    other vehicle's laps are listed apart and never win the best lap."""
+    from config import TRUCK_LABEL
+    job_id = _new_job()
+    set_job_car_numbers(job_id, "1,3")
+    _lap(job_id, 1, 1, 700, "№1")
+    _lap(job_id, 2, 1, 800, TRUCK_LABEL)
+    _lap(job_id, 3, 1, 900, "01A298UB")                     # other school's car
+    record_lap(job_id=job_id, track_uuid=f"{job_id}_track4", lap_number=1,
+               lap_time_seconds=1000, lap_time_mmss="0", timestamp_utc=utcnow(),
+               plate_estimate=None, plate_confidence=0.0, evidence_path=None,
+               start_time_seconds=990, finish_time_seconds=1000, lap_duration_seconds=10,
+               flags='["near_end"]')                          # fastest, flagged, not ours
+    report = get_lap_report(job_id)
+    assert {c["plate"] for c in report["cars"]} == {"№1", TRUCK_LABEL}
+    assert {c["plate"] for c in report["other_cars"]} == {"01A298UB", "UNKNOWN"}
+    assert report["total_laps"] == 2 and report["other_laps"] == 2
+    assert report["best_lap"]["plate"] in ("№1", TRUCK_LABEL)
+    assert report["flagged_laps"] == 0
+
+
+def test_without_named_cars_every_vehicle_is_counted():
+    job_id = _new_job()
+    _lap(job_id, 1, 1, 100, "01A298UB")
+    report = get_lap_report(job_id)
+    assert [c["plate"] for c in report["cars"]] == ["01A298UB"]
+    assert report["other_cars"] == [] and report["total_laps"] == 1
 
 
 # -------------------------------------------------- processor (needs torch) --

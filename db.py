@@ -705,6 +705,11 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
     Flags = the pipeline's own ("stitched", "near_end", "low_conf") plus the
     report's statistical ones ("outlier", "ident_weak"). Also returns the
     session real-time window and how many laps need a look.
+
+    When the job names its cars (car_numbers, e.g. "1,3"), "cars" holds only
+    those cars and the truck; laps of every other vehicle on the track go to
+    "other_cars" and are not part of the totals, the best lap or the
+    "to check" count.
     """
     from config import MIN_PLATE_CONFIDENCE, TRUCK_LABEL
     from identity import FLAG_TEXT, duration_outliers
@@ -752,15 +757,19 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
             "flags": flags,
         })
 
-    flagged_laps = 0
     for g in groups.values():
         outliers = duration_outliers([r["duration_s"] for r in g["rows"]])
         for r, is_outlier in zip(g["rows"], outliers):
             if is_outlier and "outlier" not in r["flags"]:
                 r["flags"].append("outlier")
             r["flag_text"] = "; ".join(FLAG_TEXT.get(f, f) for f in r["flags"])
-            if r["flags"]:
-                flagged_laps += 1
+
+    # Our cars (body number or the truck) vs everything else on the track.
+    named = bool(job and (job.get("car_numbers") or "").strip())
+    ours = {k: g for k, g in groups.items()
+            if not named or k.startswith("№") or k == TRUCK_LABEL}
+    others = {k: g for k, g in groups.items() if k not in ours}
+    flagged_laps = sum(1 for g in ours.values() for r in g["rows"] if r["flags"])
 
     # Fastest lap per car (only meaningful with 2+ timed laps) and overall.
     best_overall = None  # (duration_s, plate)
@@ -772,10 +781,13 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
                 for r in g["rows"]:
                     r["is_best"] = r is fastest
                 g["best"] = fastest["duration"]
-            if best_overall is None or fastest["duration_s"] < best_overall[0]:
+            if g["plate"] in ours and (best_overall is None or fastest["duration_s"] < best_overall[0]):
                 best_overall = (fastest["duration_s"], g["plate"], fastest["duration"])
 
-    cars = sorted(groups.values(), key=lambda x: (x["plate"] == "UNKNOWN", -x["laps"]))
+    def _order(gs):
+        return sorted(gs.values(), key=lambda x: (x["plate"] == "UNKNOWN", -x["laps"]))
+    cars, other_cars = _order(ours), _order(others)
+    total_laps = sum(g["laps"] for g in cars)
 
     # Self-check: crossings of a line that never became a lap. Each one is a
     # candidate lost lap (or a car entering / leaving mid-route, or the very
@@ -785,7 +797,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         us = int(job.get("unpaired_start") or 0)
         uf = int(job.get("unpaired_finish") or 0)
         unpaired = us + uf
-        share = unpaired / (len(rows) + unpaired) if (len(rows) + unpaired) else 0.0
+        share = unpaired / (len(rows) + unpaired) if (len(rows) + unpaired) else 0.0  # all vehicles
         self_check = {
             "unpaired_start": us,
             "unpaired_finish": uf,
@@ -798,7 +810,9 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
     return {
         "self_check": self_check,
         "cars": cars,
-        "total_laps": len(rows),
+        "other_cars": other_cars,
+        "total_laps": total_laps,
+        "other_laps": len(rows) - total_laps,
         "flagged_laps": flagged_laps,
         "best_lap": {"plate": best_overall[1], "duration": best_overall[2]} if best_overall else None,
         "session_start": _fmt_clock(job.get("session_start_clock")) if job else None,

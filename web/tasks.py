@@ -26,6 +26,7 @@ from db import (
     ensure_tables, get_job, update_job_status, set_progress, delete_laps_for_job,
     set_job_parts, get_job_parts, set_job_video_path,
     mutate_job_parts, utcnow, set_job_self_check, get_job_control, set_job_control,
+    get_lap_report,
 )
 # processor (torch + ultralytics) is imported lazily in run_processing_job:
 # assembly / clock-analysis jobs and the web tests don't need it, and the
@@ -448,12 +449,14 @@ def run_processing_job(job_id: str) -> dict:
             raise ProcessingCancelled("stopped by user")
 
         set_job_self_check(job_id, result.get("unpaired_start"), result.get("unpaired_finish"))
+        # The job list shows the laps of the job's own cars (other vehicles
+        # on the track are listed separately in the report).
         update_job_status(
             job_id=job_id,
             status="completed",
             finished_at=utcnow(),
             total_tracks=result["total_tracks"],
-            total_laps=result["total_laps"],
+            total_laps=get_lap_report(job_id)["total_laps"],
         )
         # process_video already emitted a final 100% progress tick via the
         # callback, so we don't overwrite the frame counters here.

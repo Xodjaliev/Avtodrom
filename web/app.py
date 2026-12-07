@@ -1387,10 +1387,12 @@ def report_csv(job_id: str):
     report = get_lap_report(job_id)
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["car", "lap", "start", "finish", "lap_time", "photo"])
-    for car in report["cars"]:
-        for r in car["rows"]:
-            w.writerow([car["plate"], r["n"], r["start"], r["finish"], r["duration"], r.get("photo") or ""])
+    w.writerow(["car", "lap", "start", "finish", "lap_time", "photo", "group"])
+    for group, cars in (("ours", report["cars"]), ("other", report.get("other_cars") or [])):
+        for car in cars:
+            for r in car["rows"]:
+                w.writerow([car["plate"], r["n"], r["start"], r["finish"], r["duration"],
+                            r.get("photo") or "", group])
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
