@@ -106,3 +106,44 @@ def test_upload_without_a_name_gets_the_date(monkeypatch):
                     files={"file": ("D05_20261125070922.mp4", b"0" * 64, "video/mp4")},
                     follow_redirects=False)
     assert get_job(r.headers["location"].split("/")[2])["title"] == "Моё имя"
+
+
+# ---------------------------------------------------------------- timer ----
+
+def test_timer_shows_elapsed_and_time_left():
+    from datetime import datetime, timedelta
+    start = datetime(2026, 12, 7, 9, 0, 0)
+    job = {"status": "processing", "started_at": start, "progress_percent": 25.0}
+    t = web_app.job_timing(job, now=start + timedelta(minutes=30))
+    assert t["elapsed"] == "30 мин 00 с"
+    assert t["left"] == "1 ч 30 мин" and len(t["finish_at"]) == 5
+
+
+def test_timer_without_enough_progress_has_no_guess():
+    from datetime import datetime, timedelta
+    start = datetime(2026, 12, 7, 9, 0, 0)
+    t = web_app.job_timing({"status": "processing", "started_at": start, "progress_percent": 0.5},
+                           now=start + timedelta(seconds=40))
+    assert t == {"elapsed": "40 с"}
+    assert web_app.job_timing({"status": "queued", "started_at": start}) == {}
+
+
+def test_finished_job_shows_how_long_it_took():
+    from datetime import datetime, timedelta
+    start = datetime(2026, 12, 7, 9, 0, 0)
+    t = web_app.job_timing({"status": "completed", "started_at": start,
+                            "finished_at": start + timedelta(hours=1, minutes=5)})
+    assert t == {"took": "1 ч 05 мин"}
+
+
+def test_timer_is_on_the_job_page_and_list():
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from db import set_progress, utcnow
+    client = TestClient(web_app.app)
+    job_id = _new_job()
+    update_job_status(job_id, "processing", started_at=utcnow() - timedelta(minutes=10))
+    set_progress(job_id, percent=50.0, frames_done=10, frames_total=20, total_laps=0, total_tracks=0)
+    page = client.get(f"/jobs/{job_id}/status").text
+    assert "Идёт 10 мин" in page and "осталось ≈ 10 мин" in page
+    assert "⏱ 10 мин" in client.get("/jobs/partial").text

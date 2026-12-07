@@ -26,6 +26,8 @@
             <div class="bar"><div class="bar-fill" style="width: {{ j.progress_percent or 0 }}%"></div></div>
             <span class="pct">{{ (j.progress_percent or 0) | round(0) | int }}%</span>
           </div>
+          {% set t = job_timing(j) if job_timing is defined else {} %}
+          {% if t.elapsed %}<div class="caption">⏱ {{ t.elapsed }}{% if t.left %} · ещё ≈ {{ t.left }}{% endif %}</div>{% endif %}
         {% else %}<span class="small muted">—</span>{% endif %}
       </td>
       <td class="t-num">

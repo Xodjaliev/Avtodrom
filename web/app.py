@@ -44,7 +44,7 @@ from db import (
     ensure_tables, create_web_job, list_jobs, get_job, set_job_lines,
     get_lap_report, update_job_status, set_job_parts, get_job_parts,
     claim_job_for_assembly, mutate_job_parts, set_job_car_numbers, last_car_numbers,
-    set_job_title, set_job_control, delete_job, delete_laps_for_job,
+    set_job_title, set_job_control, delete_job, delete_laps_for_job, utcnow,
 )
 from utils.video_parts import (
     compute_boundary_issues, compute_chain, dt_to_epoch, extract_frame_for_lines,
@@ -78,6 +78,45 @@ async def _lifespan(app: FastAPI):
 app = FastAPI(title="Avtodrom Smart", lifespan=_lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 templates.env.globals["auth_enabled"] = AUTH_ENABLED
+
+
+def _fmt_span(sec: float) -> str:
+    sec = int(max(0, sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} ч {m:02d} мин"
+    if m:
+        return f"{m} мин {s:02d} с"
+    return f"{s} с"
+
+
+def job_timing(job: dict, now=None) -> dict:
+    """Timer for the job page / list: how long the run has been going, a
+    rough time left (from the progress so far) and the expected finish clock;
+    for a finished run, how long it took."""
+    from datetime import datetime as _dt, timedelta as _td
+    start = job.get("started_at")
+    if not isinstance(start, _dt):
+        return {}
+    status = job.get("status")
+    now = now or utcnow()
+    if status in ("processing", "paused", "downloaded"):
+        elapsed = max(0.0, (now - start).total_seconds())
+        out = {"elapsed": _fmt_span(elapsed)}
+        pct = float(job.get("progress_percent") or 0)
+        if status == "processing" and 1.0 <= pct < 100 and elapsed >= 60:
+            left = elapsed * (100.0 - pct) / pct
+            out["left"] = _fmt_span(left)
+            out["finish_at"] = (_dt.now() + _td(seconds=left)).strftime("%H:%M")
+        return out
+    finished = job.get("finished_at")
+    if status == "completed" and isinstance(finished, _dt) and finished >= start:
+        return {"took": _fmt_span((finished - start).total_seconds())}
+    return {}
+
+
+templates.env.globals["job_timing"] = job_timing
 # Cache-busting token for /static assets: browsers otherwise keep serving a
 # stale app.js / style.css after an update (the editor is pure JS).
 try:

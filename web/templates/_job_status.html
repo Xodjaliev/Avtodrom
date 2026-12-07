@@ -27,6 +27,12 @@
   <p class="progress-meta">
     Кадры {{ job.progress_frames or 0 }} из {{ job.total_frames or '?' }} · засчитано: {{ laps_ru(job.total_laps) }}
   </p>
+  {% set t = job_timing(job) if job_timing is defined else {} %}
+  {% if t.elapsed %}
+  <p class="progress-meta job-timer">
+    ⏱ Идёт {{ t.elapsed }}{% if t.left %} · осталось ≈ {{ t.left }} (закончится около {{ t.finish_at }}){% elif job.status == 'processing' %} · оценка оставшегося времени появится через минуту{% endif %}{% if job.status == 'paused' %} · включая время на паузе{% endif %}
+  </p>
+  {% endif %}
   <p class="hint">
     {% if job.status == 'queued' %}Ожидает свободного обработчика…
     {% elif job.status == 'downloaded' %}Видео получено — начинаем распознавание…
@@ -96,6 +102,10 @@
     {% endif %}
     {% if report and report.flagged_laps %}
     <div class="stat"><div class="v warn">{{ report.flagged_laps }}</div><div class="k" title="Круги с пометкой ⚠ — наведите на неё, чтобы увидеть причину">Проверить</div></div>
+    {% endif %}
+    {% set t = job_timing(job) if job_timing is defined else {} %}
+    {% if t.took %}
+    <div class="stat wide"><div class="v">{{ t.took }}</div><div class="k" title="Сколько шла обработка этой записи">Обработка заняла</div></div>
     {% endif %}
     {% if report and report.session_start %}
     <div class="stat wide"><div class="v">{{ report.session_start }}–{{ report.session_end }}</div><div class="k">Время сессии</div></div>
