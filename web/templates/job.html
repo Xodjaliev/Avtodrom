@@ -17,6 +17,18 @@
 
   {% if video_available %}
   <video id="player" class="player" src="/video/{{ job.job_id }}" controls preload="metadata"></video>
+  <div class="player-skip" style="display:flex; gap:8px; justify-content:center; margin:8px 0 4px">
+    <button type="button" class="btn small" onclick="skipVideo(-15)" title="Назад на 15 секунд" aria-label="Назад на 15 секунд">⏪&nbsp;15&nbsp;с</button>
+    <button type="button" class="btn small" onclick="skipVideo(15)" title="Вперёд на 15 секунд" aria-label="Вперёд на 15 секунд">15&nbsp;с&nbsp;⏩</button>
+  </div>
+  <script>
+    // Kept inline (not in app.js) so it works without a reload of cached assets.
+    function skipVideo(sec) {
+      var v = document.getElementById("player");
+      if (!v || isNaN(v.duration)) return;
+      v.currentTime = Math.min(Math.max(0, v.currentTime + sec), v.duration);
+    }
+  </script>
   <p class="hint" style="margin:0 0 14px">Когда отчёт готов, кнопки «Старт» и «Финиш» у каждого круга перематывают запись на начало и конец круга.</p>
   {% endif %}
 
