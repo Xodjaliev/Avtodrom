@@ -623,7 +623,8 @@ class AsyncNumberReader:
 
     def __init__(self, recognizer, number_voter: CarNumberVoter,
                  targets: Optional[set], max_in_flight: int = 4,
-                 digit_views: Optional[Dict[int, Dict[str, Any]]] = None):
+                 digit_views: Optional[Dict[int, Dict[str, Any]]] = None,
+                 workers: int = 2):
         from collections import deque
         from concurrent.futures import ThreadPoolExecutor
         self.recognizer = recognizer
@@ -631,7 +632,11 @@ class AsyncNumberReader:
         self.targets = targets
         self.digit_views = digit_views
         self.max_in_flight = max(1, max_in_flight)
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="number-ocr")
+        # Two readers: the digit search (OpenCV, releases the GIL) of one car
+        # runs while the other is recognised, so the main loop no longer waits
+        # for a single busy reader. Results are still applied strictly in the
+        # order they were asked for (the deque below), so the votes are the same.
+        self._pool = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="number-ocr")
         self._pending = deque()  # (track_id, future, quality, crop, when)
 
     def submit(self, track_id: int, crop: np.ndarray, quality: float, full_scan: bool = True,
