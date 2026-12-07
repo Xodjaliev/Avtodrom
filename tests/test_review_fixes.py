@@ -197,3 +197,27 @@ def test_report_page_shows_self_check_warning():
     assert "Без пары" in html
     assert "Возможно, часть кругов потеряна" in html
     assert "СТАРТ без ФИНИША — 1" in html.replace("ФИНИШа", "ФИНИША")
+
+
+def test_report_self_check_counts_only_own_cars():
+    from db import set_job_car_numbers
+    job_id = _new_job()
+    set_job_car_numbers(job_id, "1,3")
+    for i in range(4):
+        _lap(job_id, i, 1, 100 + 900 * i, 600, "№1")
+    # Old run: only the all-vehicles number is known -> a hint, never a warning.
+    set_job_self_check(job_id, 300, 320)
+    sc = get_lap_report(job_id)["self_check"]
+    assert (sc["scope"], sc["level"], sc["all_unpaired"]) == ("mixed", "info", 620)
+    # New run: own cars 1 of 9 events (4 laps = 8 crossings) -> warn.
+    set_job_self_check(job_id, 300, 320, 1, 0)
+    sc = get_lap_report(job_id)["self_check"]
+    assert (sc["scope"], sc["unpaired"], sc["share_pct"], sc["level"]) == ("ours", 1, 11, "warn")
+    update_job_status(job_id=job_id, status="completed")
+    html = client.get(f"/jobs/{job_id}/status").text
+    assert "Возможно, потеряны круги наших машин" in html and "№1, №3" in html
+    assert "620 их пересечений" in html
+    set_job_self_check(job_id, 300, 320, 0, 0)
+    html = client.get(f"/jobs/{job_id}/status").text
+    assert "все пересечения линий сложились в круги" in html
+    assert "Возможно" not in html

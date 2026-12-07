@@ -111,12 +111,36 @@
     <div class="stat wide"><div class="v">{{ report.session_start }}–{{ report.session_end }}</div><div class="k">Время сессии</div></div>
     {% endif %}
     {% set sc = report.self_check if report else none %}
+    {# scope: "ours" - only the job's own cars; "mixed" - an older run whose
+       number includes other vehicles; "all" - a job without car numbers. #}
+    {% set sc_scope = (sc.scope if sc.scope is defined else ('mixed' if report.car_numbers else 'all')) if sc else none %}
+    {% set sc_level = 'info' if sc_scope == 'mixed' else (sc.level if sc else none) %}
+    {% set ours_names = (report.car_numbers | replace(" ", "") | replace(",", ", №")) if report and report.car_numbers else "" %}
     {% if sc %}
-    <div class="stat"><div class="v{% if sc.level == 'warn' %} warn{% endif %}">{{ sc.unpaired }}</div><div class="k" title="Пересечения линии, которые не сложились в круг: СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}">Без пары</div></div>
+    {% if sc_scope == 'ours' %}
+    <div class="stat"><div class="v{% if sc_level == 'warn' %} warn{% endif %}">{{ sc.unpaired }}</div><div class="k" title="Пересечения линий наших машин (№{{ ours_names }} и грузовая), которые не сложились в круг: СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}. Чужие машины сюда не входят.">Без пары (наши)</div></div>
+    {% elif sc_scope == 'mixed' %}
+    <div class="stat"><div class="v">{{ sc.unpaired }}</div><div class="k" title="Пересечения линий всеми машинами, которые не сложились в круг: СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}. Почти все — чужие машины без цифры.">Без пары (все машины)</div></div>
+    {% else %}
+    <div class="stat"><div class="v{% if sc_level == 'warn' %} warn{% endif %}">{{ sc.unpaired }}</div><div class="k" title="Пересечения линии, которые не сложились в круг: СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}">Без пары</div></div>
+    {% endif %}
     {% endif %}
   </div>
 
-  {% if sc and sc.level == 'warn' %}
+  {% if sc and sc_scope == 'ours' and sc_level == 'warn' %}
+  <div class="notice notice-warn">
+    <b>Возможно, потеряны круги наших машин.</b>
+    У машин №{{ ours_names }} и грузовой {{ sc.unpaired }} пересечений линий не сложились в круг
+    (СТАРТ без ФИНИШа — {{ sc.unpaired_start }}, ФИНИШ без СТАРТа — {{ sc.unpaired_finish }}).
+    Так бывает, когда цифру на багажнике не разглядели на одном из проездов или машина съехала с маршрута.
+    Сравните круги этих машин с видео: где между кругами большой перерыв, там мог потеряться круг.
+    {% if sc.all_unpaired is defined %}Чужие машины без цифры сюда не входят ({{ sc.all_unpaired }} их пересечений без пары — это нормально).{% endif %}
+  </div>
+  {% elif sc and sc_scope == 'ours' %}
+  <p class="hint">Самопроверка: у наших машин {% if sc.unpaired %}{{ sc.unpaired }} пересечений линий без пары — в пределах нормы{% else %}все пересечения линий сложились в круги{% endif %}.{% if sc.all_unpaired is defined %} Пересечения чужих машин ({{ sc.all_unpaired }}) не считаются: машину без цифры не узнать, когда она возвращается на финиш.{% endif %}</p>
+  {% elif sc and sc_scope == 'mixed' %}
+  <p class="hint">Самопроверка: {{ sc.unpaired }} пересечений линий не сложились в круг — почти все это чужие машины без цифры. Камера не видит машину весь круг, и начало с концом круга склеиваются только по цифре на багажнике (или по грузовой). Отдельная проверка только наших машин появится после <a href="/jobs/{{ job.job_id }}/configure">пересчёта</a> этой записи.</p>
+  {% elif sc and sc_level == 'warn' %}
   <div class="notice notice-warn">
     <b>Возможно, часть кругов потеряна.</b>
     {{ sc.unpaired }} пересечений линий не сложились в круг
@@ -126,7 +150,7 @@
     Попробуйте перенести линии на открытый участок и <a href="/jobs/{{ job.job_id }}/configure">пересчитать</a>.
     Часть таких событий бывает и нормой: машина в начале или конце записи, заезд не по маршруту.
   </div>
-  {% elif sc and sc.level == 'info' %}
+  {% elif sc and sc_level == 'info' %}
   <p class="hint">Самопроверка: {{ sc.unpaired }} пересечений линий не сложились в круг ({{ sc.share_pct }}% событий) — в пределах нормы.</p>
   {% endif %}
 

@@ -456,7 +456,10 @@ def _run_processing_job(job_id: str) -> dict:
         if get_job_control(job_id) == "cancel":
             raise ProcessingCancelled("stopped by user")
 
-        set_job_self_check(job_id, result.get("unpaired_start"), result.get("unpaired_finish"))
+        set_job_self_check(
+            job_id, result.get("unpaired_start"), result.get("unpaired_finish"),
+            result.get("ours_unpaired_start"), result.get("ours_unpaired_finish"),
+        )
         # The job list shows the laps of the job's own cars (other vehicles
         # on the track are listed separately in the report).
         update_job_status(

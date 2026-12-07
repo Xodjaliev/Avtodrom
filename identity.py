@@ -393,6 +393,78 @@ def pair_by_identity(
     return pairs
 
 
+def unpaired_of_known_cars(
+    starts: List[Dict[str, Any]],
+    finishes: List[Dict[str, Any]],
+    laps: List[Dict[str, Any]],
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    identity_of: Dict[Any, str],
+    dup_sec: float = 120.0,
+) -> Tuple[int, int]:
+    """Loose crossings of the job's OWN cars that stayed without a pair.
+
+    The plain counter totals mix in every other vehicle on the track (cars
+    without a body number cannot be joined, so nearly all their crossings
+    stay loose); only an identified car's leftover crossing hints at one of
+    our laps being lost. Not counted as such:
+      - a repeat on the same line within dup_sec of a crossing of the same car
+        that IS part of a lap (the tracker split the car into two tracks);
+      - a FINISH before the car's first START and a START after its last
+        FINISH: the very start / end of the recording.
+    Returns (starts, finishes) left unpaired.
+    """
+    used = {id(x) for p in pairs for x in p}
+    lap_s: Dict[str, List[float]] = {}
+    lap_f: Dict[str, List[float]] = {}
+    all_s: Dict[str, List[float]] = {}
+    all_f: Dict[str, List[float]] = {}
+
+    def put(d, key, t):
+        if key is not None and t is not None:
+            d.setdefault(key, []).append(float(t))
+
+    for s, f in pairs:
+        key = identity_of.get(f["track_id"])
+        put(lap_s, key, s.get("start_sec"))
+        put(lap_f, key, f.get("finish_sec"))
+    for lap in laps:
+        key = identity_of.get(lap["track_id"])
+        put(lap_s, key, lap.get("start_sec"))
+        put(lap_f, key, lap.get("finish_sec"))
+    for s in starts:
+        put(all_s, identity_of.get(s["track_id"]), s.get("start_sec"))
+    for f in finishes:
+        put(all_f, identity_of.get(f["track_id"]), f.get("finish_sec"))
+    for key, ts in lap_s.items():
+        all_s.setdefault(key, []).extend(ts)
+    for key, ts in lap_f.items():
+        all_f.setdefault(key, []).extend(ts)
+
+    n_start = 0
+    for s in starts:
+        key, t = identity_of.get(s["track_id"]), s.get("start_sec")
+        if id(s) in used or key is None or t is None:
+            continue
+        t = float(t)
+        if any(abs(t - x) <= dup_sec for x in lap_s.get(key, ())):
+            continue
+        if not all_f.get(key) or t > max(all_f[key]):
+            continue
+        n_start += 1
+    n_finish = 0
+    for f in finishes:
+        key, t = identity_of.get(f["track_id"]), f.get("finish_sec")
+        if id(f) in used or key is None or t is None:
+            continue
+        t = float(t)
+        if any(abs(t - x) <= dup_sec for x in lap_f.get(key, ())):
+            continue
+        if not all_s.get(key) or t < min(all_s[key]):
+            continue
+        n_finish += 1
+    return n_start, n_finish
+
+
 # --------------------------------------------------------------------------- #
 # Per-lap quality flags
 # --------------------------------------------------------------------------- #

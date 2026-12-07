@@ -165,3 +165,42 @@ def test_the_truck_is_joined_by_vehicle_type(monkeypatch, tmp_path):
     car = {"cls_votes": {2: 9.0}, "cls_frames": 10}
     assert processor._pairing_identity(3, {3: truck}, CarNumberVoter()) == processor.TRUCK_LABEL
     assert processor._pairing_identity(4, {4: car}, CarNumberVoter()) is None
+
+
+# ---- self-check: own cars' crossings left without a pair ----
+
+from identity import unpaired_of_known_cars  # noqa: E402
+
+
+def left(starts, finishes, ids, laps=()):
+    starts, finishes = list(starts), list(finishes)
+    got = pair_by_identity(starts, finishes, list(laps), ids, 120, 1200)
+    return unpaired_of_known_cars(starts, finishes, list(laps), got, ids)
+
+
+def test_unknown_cars_never_count_as_our_unpaired():
+    # Look-alike cars without a body number: none of their crossings can be
+    # joined, and none of them may raise the alarm for our cars.
+    ids = {1: "№1", 2: "№1"}
+    starts = [S(1, 100), S(10, 130), S(11, 400)]
+    finishes = [F(2, 700), F(12, 50), F(13, 800)]
+    assert left(starts, finishes, ids) == (0, 0)
+
+
+def test_our_lost_finish_is_counted():
+    # №1: lap 100 -> 700 joined; the next START at 760 never got its FINISH
+    # although the car crossed FINISH again at 1500 (too late to pair - the
+    # lap in between was lost).
+    ids = {1: "№1", 2: "№1", 3: "№1"}
+    starts = [S(1, 100), S(2, 760)]
+    finishes = [F(2, 700), F(3, 2100)]
+    assert left(starts, finishes, ids) == (1, 1)
+
+
+def test_recording_edges_and_tracker_splits_are_not_counted():
+    ids = {1: "№3", 2: "№3", 3: "№3", 4: "№3"}
+    starts = [S(1, 100), S(4, 120), S(2, 760)]       # 120: same START seen twice (split)
+    finishes = [F(9, 10), F(1, 40), F(2, 700)]        # 40: first FINISH of the day
+    ids[9] = "№1"                                      # another car's lone FINISH: its edge too
+    # 760: START after the car's last FINISH = end of the recording
+    assert left(starts, finishes, ids) == (0, 0)

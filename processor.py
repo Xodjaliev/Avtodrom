@@ -73,7 +73,7 @@ from lap_logic import (
     StartFinishCounter, CarState, format_timestamp_hms, format_clock,
     format_duration,
 )
-from identity import TrackStitcher, merge_identities, pair_by_identity
+from identity import TrackStitcher, merge_identities, pair_by_identity, unpaired_of_known_cars
 
 # Lazy model loading
 _model = None
@@ -929,6 +929,7 @@ def _pair_loose_crossings(
     notify_callback,
     logger: logging.Logger,
     digit_views: Optional[Dict[int, Dict[str, Any]]] = None,
+    leftover: Optional[Dict[str, int]] = None,
 ) -> int:
     """Turn loose START + FINISH of one car (by number / truck) into laps.
 
@@ -937,6 +938,8 @@ def _pair_loose_crossings(
     two views where the trunk digit was read on the START track and on the
     FINISH track, so anyone can check it was the same car. Screenshots and
     photos kept for crossings that stayed loose are deleted. Returns laps added.
+    `leftover` (if given) receives {"start", "finish"}: crossings of the job's
+    own identified cars that stayed loose (see unpaired_of_known_cars).
     """
     digit_views = digit_views or {}
     tids = set(counter.loose_track_ids) | {lap['track_id'] for lap in counted_laps}
@@ -949,6 +952,11 @@ def _pair_loose_crossings(
         counter.loose_starts, counter.loose_finishes, counted_laps, identity_of,
         NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
     )
+    if leftover is not None:
+        n_start, n_finish = unpaired_of_known_cars(
+            counter.loose_starts, counter.loose_finishes, counted_laps, pairs, identity_of,
+        )
+        leftover.update(start=n_start, finish=n_finish)
 
     used_evidence = set()
     for start, finish in pairs:
@@ -1685,6 +1693,7 @@ def process_video(
     # Open laps dropped at an assembled-video gap are NOT counted as unpaired:
     # their cause (missing footage) is already known and shown elsewhere.
     unpaired_start = unpaired_finish = None
+    ours_unpaired: Dict[str, int] = {}
     if two_line:
         for tid, st in counter.track_states.items():
             if st.get('in_lap'):
@@ -1708,9 +1717,14 @@ def process_video(
         joined = _pair_loose_crossings(
             job_id, counter, track_data, number_voter, counted_laps,
             track_laps, lap_records, notify_callback, logger, digit_views=digit_views,
+            leftover=ours_unpaired,
         )
         unpaired_start -= joined
         unpaired_finish -= joined
+        logger.info(
+            f"Self-check, recognised cars only: {ours_unpaired.get('start')} START without FINISH, "
+            f"{ours_unpaired.get('finish')} FINISH without START"
+        )
 
     if two_line:
         logger.info(
@@ -1845,6 +1859,10 @@ def process_video(
         'clock_available': clock.has_anchor,
         'unpaired_start': unpaired_start,
         'unpaired_finish': unpaired_finish,
+        # The same, for the cars recognised by body number / the truck only
+        # (None when crossings were not joined by identity).
+        'ours_unpaired_start': ours_unpaired.get('start'),
+        'ours_unpaired_finish': ours_unpaired.get('finish'),
     }
     logger.info(
         f"Processing complete: {result['total_tracks']} tracks, "

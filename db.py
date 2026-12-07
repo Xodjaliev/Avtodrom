@@ -105,6 +105,10 @@ jobs = Table(
     # (START without FINISH / FINISH without START). NULL = not measured.
     Column("unpaired_start", Integer),
     Column("unpaired_finish", Integer),
+    # The same, counting only the job's own recognised cars (body number /
+    # the truck): other vehicles' crossings can never be joined. NULL = old run.
+    Column("ours_unpaired_start", Integer),
+    Column("ours_unpaired_finish", Integer),
     # Body numbers of the cars that matter for this job ("1,3"); NULL = any.
     Column("car_numbers", Text),
     # Human name of the job shown in the UI instead of the job id.
@@ -460,6 +464,8 @@ def set_job_self_check(
     job_id: str,
     unpaired_start: Optional[int],
     unpaired_finish: Optional[int],
+    ours_unpaired_start: Optional[int] = None,
+    ours_unpaired_finish: Optional[int] = None,
 ) -> None:
     """Store the counter's unpaired-crossing totals (None = not measured)."""
     with engine.begin() as conn:
@@ -467,6 +473,8 @@ def set_job_self_check(
             update(jobs).where(jobs.c.job_id == job_id).values(
                 unpaired_start=unpaired_start,
                 unpaired_finish=unpaired_finish,
+                ours_unpaired_start=ours_unpaired_start,
+                ours_unpaired_finish=ours_unpaired_finish,
             )
         )
 
@@ -806,6 +814,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         unpaired = us + uf
         share = unpaired / (len(rows) + unpaired) if (len(rows) + unpaired) else 0.0  # all vehicles
         self_check = {
+            "scope": "all",
             "unpaired_start": us,
             "unpaired_finish": uf,
             "unpaired": unpaired,
@@ -813,6 +822,25 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
             # >= 10 % of all crossing events left unpaired: worth a look.
             "level": "ok" if unpaired == 0 else ("warn" if share >= 0.10 else "info"),
         }
+        if job.get("car_numbers"):
+            # Only our own cars matter: other vehicles look alike, so their
+            # START and FINISH can never be joined and would drown the signal.
+            self_check["all_unpaired"] = unpaired
+            if job.get("ours_unpaired_start") is not None:
+                os_ = int(job.get("ours_unpaired_start") or 0)
+                of_ = int(job.get("ours_unpaired_finish") or 0)
+                ours = os_ + of_
+                events = 2 * total_laps + ours
+                share = ours / events if events else 0.0
+                self_check.update(
+                    scope="ours", unpaired_start=os_, unpaired_finish=of_, unpaired=ours,
+                    share_pct=int(round(share * 100)),
+                    level="ok" if ours == 0 else ("warn" if share >= 0.10 else "info"),
+                )
+            else:
+                # Measured before the own-cars count existed: the number mixes
+                # in other vehicles, so it is no sign of our laps being lost.
+                self_check.update(scope="mixed", level="info")
 
     return {
         "self_check": self_check,
