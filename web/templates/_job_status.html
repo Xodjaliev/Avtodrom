@@ -25,7 +25,7 @@
   </div>
   <div class="bar big"><div class="bar-fill" style="width: {{ job.progress_percent or 0 }}%"></div></div>
   <p class="progress-meta">
-    Кадры {{ job.progress_frames or 0 }} из {{ job.total_frames or '?' }} · засчитано: {{ laps_ru(job.total_laps) }}
+    Кадры {{ job.progress_frames or 0 }} из {{ job.total_frames or '?' }}
   </p>
   {% set t = job_timing(job) if job_timing is defined else {} %}
   {% if t.elapsed %}
