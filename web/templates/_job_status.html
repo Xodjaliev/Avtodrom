@@ -182,9 +182,14 @@
             <td class="t-num">{{ r.start }}</td>
             <td class="t-num">{{ r.finish }}</td>
             <td class="t-num lap-time">{{ r.duration }}{% if r.is_best %}<span class="lap-flag">лучший</span>{% endif %}{% if r.flags %}<span class="lap-flag warn" title="{{ r.flag_text }}" aria-label="Проверьте: {{ r.flag_text }}">⚠ проверить</span>{% endif %}</td>
+            {# Finish seek: from the report, or (older server code) start + lap duration. #}
+            {% if r.seek_finish is defined %}{% set fin = r.seek_finish %}
+            {% elif r.seek is not none and r.duration_s is not none %}{% set fin = [r.seek + 2 + r.duration_s - 5, 0] | max %}
+            {% else %}{% set fin = none %}{% endif %}
+            {% set who = car.plate if car.plate != 'UNKNOWN' else 'машина без цифры' %}
             <td style="white-space:nowrap">
-              {% if video_available and r.seek is not none %}<button type="button" class="btn small" onclick="seekVideo({{ r.seek }})" title="Перемотать запись на START этого круга" aria-label="Показать старт круга {{ r.n }}">▶<span class="btn-label">&nbsp;Старт</span></button>{% endif %}
-              {% if video_available and r.seek_finish is defined and r.seek_finish is not none %}<button type="button" class="btn small" onclick="seekVideo({{ r.seek_finish }})" title="Перемотать запись на FINISH этого круга" aria-label="Показать финиш круга {{ r.n }}">▶<span class="btn-label">&nbsp;Финиш</span></button>{% endif %}
+              {% if video_available and r.seek is not none %}<button type="button" class="btn small" onclick='watchLap(this, {{ r.seek }}, {{ (who ~ " · круг " ~ r.n ~ " · СТАРТ в " ~ r.start) | tojson }})' title="Перемотать запись на START этого круга" aria-label="Показать старт круга {{ r.n }}">▶<span class="btn-label">&nbsp;Старт</span></button>{% endif %}
+              {% if video_available and fin is not none %}<button type="button" class="btn small" onclick='watchLap(this, {{ fin }}, {{ (who ~ " · круг " ~ r.n ~ " · ФИНИШ в " ~ r.finish) | tojson }})' title="Перемотать запись на FINISH этого круга" aria-label="Показать финиш круга {{ r.n }}">▶<span class="btn-label">&nbsp;Финиш</span></button>{% endif %}
               {% if r.evidence %}<a class="btn small" href="/evidence/{{ r.evidence }}" target="_blank" aria-label="Скриншот круга {{ r.n }}">📷<span class="btn-label">&nbsp;Кадр</span></a>{% endif %}
             </td>
           </tr>

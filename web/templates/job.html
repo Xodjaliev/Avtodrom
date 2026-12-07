@@ -16,6 +16,7 @@
   </details>
 
   {% if video_available %}
+  <div id="player-caption" aria-live="polite" style="display:none; margin:0 0 8px; padding:8px 12px; border-radius:8px; background:#fff4d6; border:1px solid #f0d58a; font-weight:600"></div>
   <video id="player" class="player" src="/video/{{ job.job_id }}" controls preload="metadata"></video>
   <div class="player-skip" style="display:flex; gap:8px; justify-content:center; margin:8px 0 4px">
     <button type="button" class="btn small" onclick="skipVideo(-15)" title="Назад на 15 секунд" aria-label="Назад на 15 секунд">⏪&nbsp;15&nbsp;с</button>
@@ -27,6 +28,18 @@
       var v = document.getElementById("player");
       if (!v || isNaN(v.duration)) return;
       v.currentTime = Math.min(Math.max(0, v.currentTime + sec), v.duration);
+    }
+    // «Старт» / «Финиш» in the report: say above the video which car and lap
+    // is being shown, and mark that row in the table.
+    function watchLap(btn, sec, what) {
+      var cap = document.getElementById("player-caption");
+      if (cap) { cap.textContent = "Сейчас: " + what; cap.style.display = "block"; }
+      document.querySelectorAll("tr.watching").forEach(function (t) {
+        t.classList.remove("watching"); t.style.background = "";
+      });
+      var tr = btn && btn.closest ? btn.closest("tr") : null;
+      if (tr) { tr.classList.add("watching"); tr.style.background = "#fff4d6"; }
+      if (window.seekVideo) window.seekVideo(sec);
     }
   </script>
   <p class="hint" style="margin:0 0 14px">Когда отчёт готов, кнопки «Старт» и «Финиш» у каждого круга перематывают запись на начало и конец круга.</p>
