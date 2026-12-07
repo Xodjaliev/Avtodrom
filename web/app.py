@@ -14,6 +14,7 @@ import hashlib
 import io
 import logging
 import mimetypes
+import queue
 import re
 import threading
 import time
@@ -62,6 +63,10 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 async def _lifespan(app: FastAPI):
     ensure_tables()
     logger.info("AvtoDrom web app started")
+    try:
+        _resume_queued_jobs()
+    except Exception as e:
+        logger.warning("could not resume queued jobs: %s", e)
     if not AUTH_ENABLED:
         logger.warning(
             "AUTH_ENABLED=false: login is OFF - anyone who can reach this port "
@@ -152,13 +157,59 @@ def _get_queue():
         return None
 
 
+# Video processing without Redis: ONE worker thread takes jobs in order.
+# Two jobs at once would share the single YOLO model and its tracker state and
+# corrupt each other's results, and fight over the GPU.
+_PROCESSING_TASK = "web.tasks.run_processing_job"
+_processing_queue: "queue.Queue[str]" = queue.Queue()
+_processing_worker: Optional[threading.Thread] = None
+_processing_lock = threading.Lock()
+
+
+def _processing_loop() -> None:
+    import importlib
+    while True:
+        job_id = _processing_queue.get()
+        try:
+            mod_name, fn_name = _PROCESSING_TASK.rsplit(".", 1)
+            getattr(importlib.import_module(mod_name), fn_name)(job_id)
+        except Exception:
+            logger.exception("processing job %s failed", job_id)
+        finally:
+            _processing_queue.task_done()
+
+
+def _submit_processing(job_id: str) -> None:
+    global _processing_worker
+    with _processing_lock:
+        if _processing_worker is None or not _processing_worker.is_alive():
+            _processing_worker = threading.Thread(
+                target=_processing_loop, daemon=True, name="processing-queue")
+            _processing_worker.start()
+        _processing_queue.put(job_id)
+    logger.info("%s queued for processing (%d waiting)", job_id, _processing_queue.qsize())
+
+
+def _resume_queued_jobs() -> None:
+    """After a restart: jobs still waiting in the queue go back into it, oldest first."""
+    if _get_queue() is not None:
+        return  # RQ keeps its own queue
+    for job in reversed(list_jobs(limit=1000)):
+        if job.get("status") == "queued":
+            _submit_processing(job["job_id"])
+
+
 def _enqueue_task(func_path: str, job_id: str, timeout: int, *extra_args) -> str:
-    """Enqueue a worker function on RQ, or run it in a daemon thread (dev)."""
+    """Enqueue a worker function on RQ, or run it in a daemon thread (dev).
+    Video processing goes through the one-at-a-time queue."""
     q = _get_queue()
     if q is not None:
         q.enqueue(func_path, job_id, *extra_args, job_timeout=timeout)
         logger.info("%s(%s) enqueued to RQ '%s'", func_path, job_id, RQ_QUEUE_NAME)
         return "queued"
+    if func_path == _PROCESSING_TASK and not extra_args:
+        _submit_processing(job_id)
+        return "inline"
     import importlib
     mod_name, fn_name = func_path.rsplit(".", 1)
     fn = getattr(importlib.import_module(mod_name), fn_name)
@@ -252,6 +303,60 @@ _CAMERA_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:ch|cam|camera|channel|канал)[-_ ]*0*(\d+)(?!\d)",
     re.IGNORECASE,
 )
+
+
+# "D05_20261125070922.mp4": the DVR channel name in front of the date.
+_DVR_CHANNEL_RE = re.compile(r"^([A-Za-z]{1,4}\d{1,3})[-_ ]+20\d{6}")
+
+
+def _title_camera(name: str) -> Optional[str]:
+    cam = _camera_hint(name)
+    if cam:
+        return cam
+    m = _DVR_CHANNEL_RE.match(name or "")
+    return m.group(1).upper() if m else None
+
+
+def _safe_dt(iso):
+    try:
+        return iso_to_dt(iso) if iso else None
+    except (TypeError, ValueError):
+        return None
+
+
+_MONTHS_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля",
+               "августа", "сентября", "октября", "ноября", "декабря")
+
+
+def default_job_title(job_id: str) -> Optional[str]:
+    """"25 ноября 2026 · D05" - the recording's date (earliest part, else the
+    file name) and camera; None when no date can be found."""
+    job = get_job(job_id) or {}
+    data = get_job_parts(job_id) or {}
+    starts, cameras = [], []
+    for part in data.get("parts") or []:
+        dt = _safe_dt(part.get("start")) or parse_time_from_filename(part.get("name") or "")
+        if dt:
+            starts.append(dt)
+        cam = _title_camera(part.get("name") or "")
+        if cam:
+            cameras.append(cam)
+    if not starts:
+        for name in (job.get("original_filename"), job.get("video_path")):
+            dt = parse_time_from_filename(Path(name).name) if name else None
+            if dt:
+                starts.append(dt)
+                cam = _title_camera(Path(name).name)
+                if cam:
+                    cameras.append(cam)
+                break
+    if not starts:
+        return None
+    d = min(starts)
+    title = f"{d.day} {_MONTHS_GEN[d.month - 1]} {d.year}"
+    if cameras:
+        title += " · " + max(set(cameras), key=cameras.count)
+    return title
 
 
 def _camera_hint(name: str) -> Optional[str]:
@@ -677,8 +782,11 @@ async def upload(
     """Create a job from an upload / server path / URL, with an optional name."""
     job_id = _gen_job_id()
     response = await _upload_impl(job_id, mode, file, server_path, url)
-    if title and title.strip() and get_job(job_id):
-        await run_in_threadpool(set_job_title, job_id, title)
+    if get_job(job_id):
+        if not (title and title.strip()):
+            title = await run_in_threadpool(default_job_title, job_id)
+        if title:
+            await run_in_threadpool(set_job_title, job_id, title)
     return response
 
 
