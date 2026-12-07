@@ -221,3 +221,26 @@ def test_report_self_check_counts_only_own_cars():
     html = client.get(f"/jobs/{job_id}/status").text
     assert "все пересечения линий сложились в круги" in html
     assert "Возможно" not in html
+
+
+def test_report_lists_starts_without_finish():
+    from db import set_job_car_numbers, set_job_open_starts
+    job_id = _new_job()
+    set_job_car_numbers(job_id, "1,3")
+    _lap(job_id, 1, 1, 700, 600, "№1")
+    set_job_open_starts(job_id, [
+        {"car": "№1", "start_sec": 760.0, "start_clock": "2026-12-01T12:10:53"},
+        {"car": "№3", "start_sec": 900.0, "start_clock": None},
+    ])
+    rep = get_lap_report(job_id)
+    assert rep["open_starts"] == 2 and rep["total_laps"] == 1
+    by = {g["plate"]: g for g in rep["cars"]}
+    assert by["№1"]["open_starts"] == [{"start": "12:10:53", "seek": 758.0}]
+    assert by["№3"]["laps"] == 0 and len(by["№3"]["open_starts"]) == 1  # a car with only an open start
+    update_job_status(job_id=job_id, status="completed")
+    html = client.get(f"/jobs/{job_id}/status").text
+    assert "+1 старт без финиша" in html and "Старт в 12:10:53" in html
+    assert "не засчитан" in html
+    # Old runs (nothing stored) show nothing extra.
+    set_job_open_starts(job_id, None)
+    assert "старт без финиша" not in client.get(f"/jobs/{job_id}/status").text

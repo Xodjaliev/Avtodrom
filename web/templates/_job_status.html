@@ -180,10 +180,12 @@
     {% endif %}
     {% for car in section_cars %}
     {% set has_photo = car.rows | selectattr('photo') | list %}
+    {% set opens = car.open_starts if car.open_starts is defined else [] %}
     <div class="car-block">
       <h3>
         {% if car.plate != 'UNKNOWN' %}<span class="plate">{{ car.plate }}</span>{% else %}<span class="plate unknown">БЕЗ ЦИФРЫ</span>{% endif %}
         <span class="chip small">{{ laps_ru(car.laps) }}</span>
+        {% if opens %}<span class="chip small" style="background:#fff4d6; border:1px solid #f0d58a; color:#7a5200" title="Машина пересекла СТАРТ, но её финиш программа не узнала — эти круги не засчитаны, проверьте по видео">+{{ opens | length }} старт без финиша</span>{% endif %}
         {% if car.plate == report.truck_label %}
         <span class="confidence" title="Цифры на этой машине нет — её узнали по типу: на стольких кадрах нейросеть видела грузовую. На подсчёт кругов не влияет.">грузовая по {{ (car.confidence * 100) | round(0) | int }}% кадров</span>
         {% elif car.plate != 'UNKNOWN' %}
@@ -195,6 +197,7 @@
       {% elif car.plate == 'UNKNOWN' and car.rows | selectattr('evidence') | list %}
       <p class="hint" style="margin:0 0 8px">Откройте «Кадр» у любого круга — по скриншоту обычно видно, чья это машина.</p>
       {% endif %}
+      {% if car.rows %}
       <div class="table-scroll">
       <table class="grid">
         <thead><tr><th>Круг</th>{% if has_photo %}<th>Фото</th>{% endif %}<th>Старт</th><th>Финиш</th><th>Время круга</th><th><span class="vh">Действия</span></th></tr></thead>
@@ -221,6 +224,25 @@
         </tbody>
       </table>
       </div>
+      {% endif %}
+      {% if opens %}
+      {# Our car crossed START, but its FINISH was not recognised (the trunk
+         digit was not seen there). Not counted - shown so nothing is lost silently. #}
+      <div class="open-starts" style="margin-top:10px; padding:10px 14px; border-radius:10px; background:#fff8e6; border:1px solid #f0d58a">
+        <p style="margin:0 0 8px"><b>⚠ Старт без финиша — {{ opens | length }}</b>. Машина {{ car.plate }} пересекла СТАРТ, а на финише программа её не узнала (цифру на багажнике не было видно — например, машина сразу уехала на стоянку). Такой круг <b>не засчитан</b>: посмотрите по видео — если круг был, учтите его сами.</p>
+        <table class="grid">
+          <tbody>
+          {% for o in opens %}
+          <tr>
+            <td class="t-num">Старт в {{ o.start }}</td>
+            <td>финиш не распознан</td>
+            <td style="white-space:nowrap">{% if video_available and o.seek is not none %}<button type="button" class="btn small" onclick='watchLap(this, {{ o.seek }}, {{ (car.plate ~ " · старт без финиша · СТАРТ в " ~ o.start) | tojson }})' title="Перемотать запись на этот START" aria-label="Показать старт без финиша в {{ o.start }}">▶<span class="btn-label">&nbsp;Старт</span></button>{% endif %}</td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
     </div>
     {% endfor %}
     {% endfor %}

@@ -1,4 +1,5 @@
 """Database models and operations for AvtoDrom Lap Counter."""
+import json
 import logging
 import os
 from sqlalchemy import (
@@ -109,6 +110,9 @@ jobs = Table(
     # the truck): other vehicles' crossings can never be joined. NULL = old run.
     Column("ours_unpaired_start", Integer),
     Column("ours_unpaired_finish", Integer),
+    # JSON [{car, start_sec, start_clock}]: our cars' STARTs whose FINISH was
+    # never recognised (the car drove off without showing its number). NULL = old run.
+    Column("open_starts_json", Text),
     # Body numbers of the cars that matter for this job ("1,3"); NULL = any.
     Column("car_numbers", Text),
     # Human name of the job shown in the UI instead of the job id.
@@ -479,6 +483,16 @@ def set_job_self_check(
         )
 
 
+def set_job_open_starts(job_id: str, items: Optional[List[Dict[str, Any]]]) -> None:
+    """Store our cars' STARTs without a recognised FINISH (None = not measured)."""
+    with engine.begin() as conn:
+        conn.execute(
+            update(jobs).where(jobs.c.job_id == job_id).values(
+                open_starts_json=json.dumps(items, ensure_ascii=False) if items is not None else None
+            )
+        )
+
+
 # ============ Car Operations ============
 
 def upsert_car(plate: str, first_seen: datetime = None, last_seen: datetime = None) -> int:
@@ -779,6 +793,28 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
                 r["flags"].append("outlier")
             r["flag_text"] = "; ".join(FLAG_TEXT.get(f, f) for f in r["flags"])
 
+    # STARTs of our cars whose FINISH was not recognised: listed, not counted.
+    try:
+        open_items = json.loads(job.get("open_starts_json") or "[]") if job else []
+    except (TypeError, ValueError):
+        open_items = []
+    for item in open_items or []:
+        car = item.get("car")
+        if not car:
+            continue
+        g = groups.setdefault(car, {"plate": car, "laps": 0, "confidence": 0.0, "rows": []})
+        clock = None
+        if item.get("start_clock"):
+            try:
+                clock = datetime.fromisoformat(item["start_clock"])
+            except ValueError:
+                clock = None
+        sec = item.get("start_sec")
+        g.setdefault("open_starts", []).append({
+            "start": _fmt_clock(clock) or _fmt_offset(sec) or "—",
+            "seek": max(0.0, float(sec) - 2.0) if sec is not None else None,
+        })
+
     # Our cars (body number or the truck) vs everything else on the track.
     named = bool(job and (job.get("car_numbers") or "").strip())
     ours = {k: g for k, g in groups.items()
@@ -803,6 +839,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         return sorted(gs.values(), key=lambda x: (x["plate"] == "UNKNOWN", -x["laps"]))
     cars, other_cars = _order(ours), _order(others)
     total_laps = sum(g["laps"] for g in cars)
+    open_total = sum(len(g.get("open_starts", [])) for g in cars)
 
     # Self-check: crossings of a line that never became a lap. Each one is a
     # candidate lost lap (or a car entering / leaving mid-route, or the very
@@ -847,6 +884,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         "cars": cars,
         "other_cars": other_cars,
         "total_laps": total_laps,
+        "open_starts": open_total,
         "other_laps": len(rows) - total_laps,
         "flagged_laps": flagged_laps,
         "best_lap": {"plate": best_overall[1], "duration": best_overall[2]} if best_overall else None,

@@ -73,7 +73,10 @@ from lap_logic import (
     StartFinishCounter, CarState, format_timestamp_hms, format_clock,
     format_duration,
 )
-from identity import TrackStitcher, merge_identities, pair_by_identity, unpaired_of_known_cars
+from identity import (
+    TrackStitcher, merge_identities, pair_by_identity, unpaired_of_known_cars,
+    open_starts_of_known_cars,
+)
 
 # Lazy model loading
 _model = None
@@ -957,6 +960,20 @@ def _pair_loose_crossings(
             counter.loose_starts, counter.loose_finishes, counted_laps, pairs, identity_of,
         )
         leftover.update(start=n_start, finish=n_finish)
+        open_starts = open_starts_of_known_cars(
+            counter.loose_starts, counted_laps, pairs, identity_of,
+        )
+        for o in open_starts:
+            logger.info(
+                f"START without FINISH: {o['car']} at "
+                f"{format_clock(o.get('start_clock')) or format_timestamp_hms(o['start_sec'])} "
+                f"(its FINISH was not recognised - check on video)"
+            )
+        leftover["open_starts"] = [
+            {"car": o["car"], "start_sec": o["start_sec"],
+             "start_clock": o["start_clock"].isoformat() if o.get("start_clock") else None}
+            for o in open_starts
+        ]
 
     used_evidence = set()
     for start, finish in pairs:
@@ -1863,6 +1880,8 @@ def process_video(
         # (None when crossings were not joined by identity).
         'ours_unpaired_start': ours_unpaired.get('start'),
         'ours_unpaired_finish': ours_unpaired.get('finish'),
+        # Our cars' STARTs whose FINISH was never recognised (listed in the report).
+        'open_starts': ours_unpaired.get('open_starts'),
     }
     logger.info(
         f"Processing complete: {result['total_tracks']} tracks, "

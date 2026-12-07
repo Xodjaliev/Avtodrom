@@ -204,3 +204,33 @@ def test_recording_edges_and_tracker_splits_are_not_counted():
     ids[9] = "№1"                                      # another car's lone FINISH: its edge too
     # 760: START after the car's last FINISH = end of the recording
     assert left(starts, finishes, ids) == (0, 0)
+
+
+# ---------------------------------------------- start without finish ----
+from identity import open_starts_of_known_cars  # noqa: E402
+
+
+def opens(starts, finishes, ids, laps=()):
+    starts, finishes = list(starts), list(finishes)
+    got = pair_by_identity(starts, finishes, list(laps), ids, 300, 1200)
+    return [(o["car"], o["start_sec"]) for o in open_starts_of_known_cars(starts, list(laps), got, ids)]
+
+
+def test_start_whose_finish_was_not_recognised_is_listed():
+    # №1: 100 -> 700 joined. At 760 it starts again, finishes anonymously
+    # (track 50, digit not seen) and drives off - that START must be listed.
+    ids = {1: "№1", 2: "№1", 3: "№1"}
+    starts = [S(1, 100), S(3, 760)]
+    finishes = [F(2, 700), F(50, 1300)]
+    assert opens(starts, finishes, ids) == [("№1", 760.0)]
+
+
+def test_open_starts_skip_strangers_repeats_and_joined_laps():
+    ids = {1: "№3", 2: "№3", 4: "№3"}
+    starts = [S(1, 100), S(4, 150), S(10, 400)]  # 150: same START seen twice; 10: no digit
+    finishes = [F(2, 700)]
+    assert opens(starts, finishes, ids) == []
+    # A START already inside a counted lap is not "open" either.
+    lap = {"track_id": 7, "start_sec": 2000.0, "finish_sec": 2600.0}
+    ids[7] = ids[8] = "№3"
+    assert opens(starts + [S(8, 2030)], finishes, ids, [lap]) == []

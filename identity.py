@@ -393,6 +393,46 @@ def pair_by_identity(
     return pairs
 
 
+def open_starts_of_known_cars(
+    starts: List[Dict[str, Any]],
+    laps: List[Dict[str, Any]],
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]],
+    identity_of: Dict[Any, str],
+    dup_sec: float = 120.0,
+) -> List[Dict[str, Any]]:
+    """STARTs of our recognised cars that no FINISH was found for.
+
+    A car that finishes and drives straight off to the parking lot never
+    shows its trunk digit on that pass, so the FINISH stays anonymous and the
+    lap cannot be joined. Rather than guess which car it was, the report lists
+    such a START ("start without finish") for the operator to check on video.
+    A repeat within dup_sec of a START that is part of a lap (or of an already
+    listed one) of the same car is the same crossing seen twice - skipped.
+    Returns [{car, start_sec, start_clock}] in time order.
+    """
+    used = {id(x) for p in pairs for x in p}
+    taken: Dict[str, List[float]] = {}
+    for s, f in pairs:
+        key = identity_of.get(f["track_id"])
+        if key is not None and s.get("start_sec") is not None:
+            taken.setdefault(key, []).append(float(s["start_sec"]))
+    for lap in laps:
+        key = identity_of.get(lap["track_id"])
+        if key is not None and lap.get("start_sec") is not None:
+            taken.setdefault(key, []).append(float(lap["start_sec"]))
+    out: List[Dict[str, Any]] = []
+    for s in sorted(starts, key=lambda x: x.get("start_sec") or 0.0):
+        key, t = identity_of.get(s["track_id"]), s.get("start_sec")
+        if id(s) in used or key is None or t is None:
+            continue
+        t = float(t)
+        if any(abs(t - x) <= dup_sec for x in taken.get(key, ())):
+            continue
+        taken.setdefault(key, []).append(t)
+        out.append({"car": key, "start_sec": t, "start_clock": s.get("start_clock")})
+    return out
+
+
 def unpaired_of_known_cars(
     starts: List[Dict[str, Any]],
     finishes: List[Dict[str, Any]],

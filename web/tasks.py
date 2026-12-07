@@ -26,7 +26,7 @@ from db import (
     ensure_tables, get_job, update_job_status, set_progress, delete_laps_for_job,
     set_job_parts, get_job_parts, set_job_video_path,
     mutate_job_parts, utcnow, set_job_self_check, get_job_control, set_job_control,
-    get_lap_report,
+    get_lap_report, set_job_open_starts,
 )
 # processor (torch + ultralytics) is imported lazily in run_processing_job:
 # assembly / clock-analysis jobs and the web tests don't need it, and the
@@ -420,6 +420,7 @@ def _run_processing_job(job_id: str) -> dict:
         if wiped:
             logger.info(f"Removed {wiped} lap(s) from a previous run of {job_id}")
         set_job_self_check(job_id, None, None)  # previous run's numbers are stale
+        set_job_open_starts(job_id, None)
 
         def on_progress(p: dict):
             set_progress(
@@ -460,6 +461,7 @@ def _run_processing_job(job_id: str) -> dict:
             job_id, result.get("unpaired_start"), result.get("unpaired_finish"),
             result.get("ours_unpaired_start"), result.get("ours_unpaired_finish"),
         )
+        set_job_open_starts(job_id, result.get("open_starts"))
         # The job list shows the laps of the job's own cars (other vehicles
         # on the track are listed separately in the report).
         update_job_status(
