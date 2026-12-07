@@ -58,3 +58,26 @@ def test_processing_job_runs_inside_the_hold(monkeypatch):
 def test_real_windows_call_works():
     with ka.keep_awake() as held:
         assert held
+
+
+class _FakeKernelQoS(_FakeKernel):
+    def __init__(self):
+        super().__init__()
+        self.qos = []
+
+    def SetProcessInformation(self, h, cls, ref, size):
+        self.qos.append(ref._obj.ControlMask)
+        return 1
+
+
+def test_power_throttling_is_off_during_the_run_and_restored(monkeypatch):
+    k = _FakeKernelQoS()
+    monkeypatch.setattr(ka, "_kernel32", lambda: k)
+    with ka.keep_awake():
+        assert k.qos == [ka.PROCESS_POWER_THROTTLING_EXECUTION_SPEED]
+    assert k.qos == [ka.PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0]
+
+
+@pytest.mark.skipif(ka._kernel32() is None, reason="Windows only")
+def test_real_power_throttling_call_works():
+    assert ka.set_full_speed(True) and ka.set_full_speed(False)

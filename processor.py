@@ -55,6 +55,7 @@ from config import (
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     REAR_DIGIT_ENABLED, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF,
     REAR_DIGIT_EVERY_N_FRAMES, CAR_NUMBER_SIDE_SCAN, YOLO_PRESCALE, YOLO_TENSORRT,
+    YOLO_GPU_PREPROCESS,
     NUMBER_PAIRING_ENABLED, NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
     TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
@@ -336,6 +337,37 @@ def build_tracker_config(out_dir: Optional[Path] = None) -> str:
     return str(path)
 
 
+def gpu_letterbox_fits(img_shape, imgsz, stride: int = 32) -> bool:
+    """True when ultralytics' letterbox would only PAD this image (no resize):
+    then gpu_letterbox gives identical pixels. Otherwise use the CPU path."""
+    h, w = img_shape[:2]
+    H, W = int(np.ceil(h / stride)) * stride, int(np.ceil(w / stride)) * stride
+    if isinstance(imgsz, (list, tuple)):      # fixed input (TensorRT engine)
+        # scale = min(H/h, W/w) is exactly 1 only when one side already fits.
+        return (int(imgsz[0]), int(imgsz[1])) == (H, W) and (h == H or w == W)
+    return max(h, w) == int(imgsz)            # .pt model: rect letterbox, long side = imgsz
+
+
+def gpu_letterbox(img: np.ndarray, device, half: bool, stride: int = 32):
+    """BGR uint8 HxWx3 -> normalised RGB BCHW tensor on `device`, padded to a
+    multiple of `stride` exactly like ultralytics' LetterBox (centre padding,
+    value 114, no resize). Returns (tensor, top_pad, left_pad)."""
+    import torch
+    import torch.nn.functional as F
+    h, w = img.shape[:2]
+    dh = (int(np.ceil(h / stride)) * stride - h) / 2
+    dw = (int(np.ceil(w / stride)) * stride - w) / 2
+    top, bottom = round(dh - 0.1), round(dh + 0.1)
+    left, right = round(dw - 0.1), round(dw + 0.1)
+    x = torch.from_numpy(np.ascontiguousarray(img)).to(device)
+    x = x.flip(-1).permute(2, 0, 1).unsqueeze(0)            # BGR HWC -> RGB BCHW
+    if top or bottom or left or right:
+        x = F.pad(x, (left, right, top, bottom), value=114)
+    x = x.half() if half else x.float()
+    x /= 255
+    return x.contiguous(), top, left
+
+
 def detect_and_track_with_yolo(
     frame: np.ndarray,
     model: YOLO,
@@ -358,8 +390,12 @@ def detect_and_track_with_yolo(
     on; boxes are mapped back to full-frame pixels.
     """
     use_small = yolo_frame is not None and yolo_scale and yolo_scale < 1.0
+    src, top, left = (yolo_frame if use_small else frame), 0, 0
+    gpu_ok = YOLO_GPU_PREPROCESS and str(device).startswith("cuda")
+    if use_small and gpu_ok and gpu_letterbox_fits(yolo_frame.shape, imgsz):
+        src, top, left = gpu_letterbox(yolo_frame, device, half)
     results = model.track(
-        yolo_frame if use_small else frame,
+        src,
         persist=True,
         tracker=tracker,
         conf=DETECTION_CONFIDENCE if conf is None else conf,
@@ -376,6 +412,10 @@ def detect_and_track_with_yolo(
         if r.boxes is None or r.boxes.id is None:
             continue
         boxes = r.boxes.xyxy.cpu().numpy()
+        if top or left:                       # GPU letterbox: undo the padding
+            h, w = yolo_frame.shape[:2]
+            boxes = boxes - np.array([left, top, left, top], dtype=boxes.dtype)
+            boxes = np.clip(boxes, 0, [w, h, w, h])
         if use_small:
             boxes = boxes / yolo_scale
         confidences = r.boxes.conf.cpu().numpy()
@@ -1321,7 +1361,11 @@ def process_video(
             # Empty track and no car mid-lap: skip the YOLO pass on this frame.
             if idle_gate is not None:
                 busy = two_line and counter.open_laps() > 0
-                if not idle_gate.should_detect(frame, timestamp_sec, busy=busy):
+                # The prescaled copy is enough to see motion (and far cheaper).
+                gate_img = frame_info.get('yolo_frame')
+                if gate_img is None:
+                    gate_img = frame
+                if not idle_gate.should_detect(gate_img, timestamp_sec, busy=busy):
                     _report_progress(frame_idx, expected_total, len(lap_records), len(track_data))
                     continue
 

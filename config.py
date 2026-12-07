@@ -394,6 +394,9 @@ YOLO_PRESCALE = os.getenv("YOLO_PRESCALE", "true").lower() in ("1", "true", "yes
 # Use the TensorRT build of the model (tools/build_trt.py) when one exists for
 # the video's frame size: the same network, 2-3x faster on an NVIDIA GPU.
 YOLO_TENSORRT = os.getenv("YOLO_TENSORRT", "true").lower() in ("1", "true", "yes")
+# Prepare the (prescaled) frame for YOLO on the GPU instead of the CPU:
+# same pixels as ultralytics' letterbox, several ms less per frame.
+YOLO_GPU_PREPROCESS = os.getenv("YOLO_GPU_PREPROCESS", "true").lower() in ("1", "true", "yes")
 
 # Windows: don't let the laptop idle-sleep while a video is processed
 # (utils/keep_awake.py). The lid or "Sleep" still put it to sleep.
