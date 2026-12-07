@@ -386,6 +386,11 @@ YOLO_IMGSZ = int(os.getenv("YOLO_IMGSZ", 640))
 # Ignored on CPU.
 YOLO_HALF = os.getenv("YOLO_HALF", "true").lower() in ("1", "true", "yes")
 
+# Shrink each frame to YOLO_IMGSZ in the video-reader thread (in parallel with
+# the GPU) instead of letting YOLO do it in the main loop: on 2560x1440 that
+# resize was ~7 of the ~25 ms per frame. OCR crops still come from the full frame.
+YOLO_PRESCALE = os.getenv("YOLO_PRESCALE", "true").lower() in ("1", "true", "yes")
+
 # How often the pipeline reports progress to the DB (seconds).
 PROGRESS_UPDATE_INTERVAL = float(os.getenv("PROGRESS_UPDATE_INTERVAL", 3.0))
 

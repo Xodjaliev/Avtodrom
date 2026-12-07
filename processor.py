@@ -54,7 +54,7 @@ from config import (
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     REAR_DIGIT_ENABLED, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF,
-    REAR_DIGIT_EVERY_N_FRAMES, CAR_NUMBER_SIDE_SCAN,
+    REAR_DIGIT_EVERY_N_FRAMES, CAR_NUMBER_SIDE_SCAN, YOLO_PRESCALE,
     NUMBER_PAIRING_ENABLED, NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
     TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
@@ -104,6 +104,7 @@ def stream_video_frames(
     target_fps: float = None,
     logger: Optional[logging.Logger] = None,
     prefetch: int = PREFETCH_FRAMES,
+    yolo_size: Optional[int] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """Like _decode_frames, but decodes in a background thread.
 
@@ -111,9 +112,10 @@ def stream_video_frames(
     sat idle while the other worked. OpenCV releases the GIL while decoding,
     so a reader thread runs truly in parallel with the analysis loop.
     The order of frames and their contents are exactly the same.
+    yolo_size: also hand over a copy shrunk for YOLO (see _decode_frames).
     """
     if not prefetch or prefetch <= 0:
-        yield from _decode_frames(video_path, target_fps, logger)
+        yield from _decode_frames(video_path, target_fps, logger, yolo_size)
         return
 
     import queue
@@ -134,7 +136,7 @@ def stream_video_frames(
 
     def _reader() -> None:
         try:
-            for info in _decode_frames(video_path, target_fps, logger):
+            for info in _decode_frames(video_path, target_fps, logger, yolo_size):
                 if not _put(info):
                     return
             _put(_END)
@@ -166,7 +168,8 @@ def stream_video_frames(
 def _decode_frames(
     video_path: str,
     target_fps: float = None,
-    logger: Optional[logging.Logger] = None
+    logger: Optional[logging.Logger] = None,
+    yolo_size: Optional[int] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """
     Stream frames from video without saving to disk.
@@ -176,6 +179,10 @@ def _decode_frames(
     container PTS (CAP_PROP_POS_MSEC) for accurate lap times.
 
     Yields dicts with: frame (BGR), frame_idx, timestamp_sec, original_frame_idx.
+    With yolo_size also 'yolo_frame' (the frame shrunk so its long side is
+    yolo_size - what YOLO would do itself) and 'yolo_scale' (yolo/frame px):
+    shrinking a 2560x1440 frame costs ~7 ms of CPU, done here it runs in the
+    reader thread while the GPU works on the previous frame.
     """
     if logger is None:
         logger = logging.getLogger(__name__)
@@ -224,13 +231,24 @@ def _decode_frames(
                 timestamp_sec = 0.0
 
             if frame_count % frame_interval == 0:
-                yield {
+                info = {
                     'frame': frame,
                     'frame_idx': processed_count,
                     'timestamp_sec': timestamp_sec,
                     'original_frame_idx': frame_count,
                     'expected_total': expected_total,
                 }
+                if yolo_size:
+                    fh, fw = frame.shape[:2]
+                    scale = yolo_size / float(max(fh, fw))
+                    if scale < 1.0:
+                        # Same interpolation as ultralytics' own letterbox.
+                        info['yolo_frame'] = cv2.resize(
+                            frame, (round(fw * scale), round(fh * scale)),
+                            interpolation=cv2.INTER_LINEAR,
+                        )
+                        info['yolo_scale'] = scale
+                yield info
                 processed_count += 1
                 if processed_count % 500 == 0:
                     progress = (frame_count / total_frames * 100) if total_frames > 0 else 0
@@ -292,6 +310,8 @@ def detect_and_track_with_yolo(
     half: bool = False,
     tracker: str = "bytetrack.yaml",
     conf: Optional[float] = None,
+    yolo_frame: Optional[np.ndarray] = None,
+    yolo_scale: float = 1.0,
 ) -> List[Dict[str, Any]]:
     """
     Detect and track vehicles using YOLO's built-in ByteTrack / BoT-SORT.
@@ -300,9 +320,12 @@ def detect_and_track_with_yolo(
     class_id and a stable track_id. `conf` is the threshold of boxes handed to
     the tracker (keep it LOW - see build_tracker_config); callers decide which
     tracks are confident enough to count.
+    yolo_frame / yolo_scale: an already shrunk copy of the frame to run YOLO
+    on; boxes are mapped back to full-frame pixels.
     """
+    use_small = yolo_frame is not None and yolo_scale and yolo_scale < 1.0
     results = model.track(
-        frame,
+        yolo_frame if use_small else frame,
         persist=True,
         tracker=tracker,
         conf=DETECTION_CONFIDENCE if conf is None else conf,
@@ -319,6 +342,8 @@ def detect_and_track_with_yolo(
         if r.boxes is None or r.boxes.id is None:
             continue
         boxes = r.boxes.xyxy.cpu().numpy()
+        if use_small:
+            boxes = boxes / yolo_scale
         confidences = r.boxes.conf.cpu().numpy()
         class_ids = r.boxes.cls.cpu().numpy()
         track_ids = r.boxes.id.cpu().numpy()
@@ -1208,7 +1233,8 @@ def process_video(
     logger.info("Processing frames from video stream...")
     try:
         for frame_info in stream_video_frames(
-            str(video_path), target_fps=FPS_FOR_PROCESSING, logger=logger
+            str(video_path), target_fps=FPS_FOR_PROCESSING, logger=logger,
+            yolo_size=YOLO_IMGSZ if YOLO_PRESCALE else None,
         ):
             frame = frame_info['frame']
             frame_idx = frame_info['frame_idx']
@@ -1264,6 +1290,8 @@ def process_video(
             detections = detect_and_track_with_yolo(
                 frame, model, device=device, imgsz=YOLO_IMGSZ, half=YOLO_HALF,
                 tracker=tracker_cfg, conf=TRACK_CONF,
+                yolo_frame=frame_info.get('yolo_frame'),
+                yolo_scale=frame_info.get('yolo_scale', 1.0),
             )
             if idle_gate is not None:
                 idle_gate.observe([d['bbox'] for d in detections], timestamp_sec)
