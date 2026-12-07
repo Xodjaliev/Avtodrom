@@ -25,6 +25,7 @@ Public API kept stable for worker.py and tests:
 """
 import cv2
 import json
+import os
 import numpy as np
 from ultralytics import YOLO
 from pathlib import Path
@@ -52,6 +53,9 @@ from config import (
     CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES,
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
+    REAR_DIGIT_ENABLED, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF,
+    REAR_DIGIT_EVERY_N_FRAMES,
+    NUMBER_PAIRING_ENABLED, NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
     CAR_PHOTO_ENABLED, CAR_PHOTO_PADDING,
     TRUCK_GROUP_ENABLED, TRUCK_LABEL, TRUCK_CLASSES, TRUCK_MIN_SHARE, TRUCK_MIN_FRAMES,
     IDLE_SKIP_ENABLED, IDLE_AFTER_SEC, IDLE_PROBE_SEC, MOTION_PIXEL_DELTA, MOTION_MIN_PIXELS,
@@ -68,7 +72,7 @@ from lap_logic import (
     StartFinishCounter, CarState, format_timestamp_hms, format_clock,
     format_duration,
 )
-from identity import TrackStitcher, merge_identities
+from identity import TrackStitcher, merge_identities, pair_by_identity
 
 # Lazy model loading
 _model = None
@@ -457,14 +461,29 @@ def _number_attempt_allowed(track_meta: Dict[str, Any], box_h: int) -> bool:
     return False
 
 
-def _read_target_number(
+def _read_rear_digit(
     recognizer, crop: np.ndarray, targets: Optional[set]
+) -> Tuple[Optional[str], float]:
+    """The lone trunk digit (cheap: only digit-shaped marks are recognised)."""
+    reader = getattr(recognizer, "read_digit_mark", None)
+    if not REAR_DIGIT_ENABLED or reader is None:
+        return None, 0.0
+    return reader(crop, targets, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF)
+
+
+def _read_target_number(
+    recognizer, crop: np.ndarray, targets: Optional[set], full_scan: bool = True,
 ) -> Tuple[Optional[str], float]:
     """Body-number read accepting only the job's target digits.
 
+    First the lone trunk digit (seen from behind), then - unless full_scan is
+    False - the general text scan of the whole car (a big number on the side).
     OCR still sees all digits (restricting its alphabet would force a 7 into a
     1); a digit outside the target list is treated as a misread and dropped.
     """
+    num, conf = _read_rear_digit(recognizer, crop, targets)
+    if num or not full_scan:
+        return num, conf
     num, conf = recognizer.read_car_number(crop, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF)
     if num and targets and num not in targets:
         return None, 0.0
@@ -493,11 +512,13 @@ class AsyncNumberReader:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="number-ocr")
         self._pending = deque()  # (track_id, future, quality)
 
-    def submit(self, track_id: int, crop: np.ndarray, quality: float) -> None:
+    def submit(self, track_id: int, crop: np.ndarray, quality: float, full_scan: bool = True) -> None:
         self.drain()
         while len(self._pending) >= self.max_in_flight:
             self._apply(*self._pending.popleft())
-        fut = self._pool.submit(_read_target_number, self.recognizer, crop.copy(), self.targets)
+        fut = self._pool.submit(
+            _read_target_number, self.recognizer, crop.copy(), self.targets, full_scan
+        )
         self._pending.append((track_id, fut, quality))
 
     def _apply(self, track_id: int, fut, quality: float) -> None:
@@ -537,6 +558,12 @@ def _maybe_sample_plate(
     only when PLATE_OCR_ENABLED - the license plate. Skips tiny boxes, reads a
     far car every PLATE_READ_EVERY_N_FRAMES frames and caps attempts per track,
     so OCR time is spent only on cars that are not identified yet.
+
+    When a car's full attempts are used up it still gets a cheap look for the
+    trunk digit every REAR_DIGIT_EVERY_N_FRAMES frames: the attempts go while
+    it stands near the office side-on, and its back (where the digit is) only
+    shows later, as it drives away over START and gets SMALLER - so the
+    "seen bigger" reopening never fires for it.
     """
     bbox = det['bbox']
     x1, y1, x2, y2 = map(int, bbox)
@@ -544,14 +571,18 @@ def _maybe_sample_plate(
     if box_h < PLATE_MIN_BBOX_HEIGHT:
         return
 
-    want_number = (
+    unidentified = (
         CAR_NUMBER_ENABLED
         and not _number_confirmed(number_voter, det['track_id'])
         and number_voter.votes_total(det['track_id']) < CAR_NUMBER_MAX_SAMPLES
-        and _number_attempt_allowed(track_meta, box_h)
+    )
+    want_number = unidentified and _number_attempt_allowed(track_meta, box_h)
+    want_rear = (
+        unidentified and not want_number and REAR_DIGIT_ENABLED
+        and frame_count % max(1, REAR_DIGIT_EVERY_N_FRAMES) == 0
     )
     want_plate = PLATE_OCR_ENABLED and track_meta['plate_samples'] < PLATE_MAX_SAMPLES_PER_TRACK
-    if not (want_number or want_plate):
+    if not (want_number or want_rear or want_plate):
         return
     if not recognizer.available:
         return
@@ -560,6 +591,8 @@ def _maybe_sample_plate(
     # sample every frame; when it's far, keep the cheaper N-frame cadence.
     every = 1 if box_h >= 2 * PLATE_MIN_BBOX_HEIGHT else PLATE_READ_EVERY_N_FRAMES
     if frame_count % every != 0:
+        want_number = want_plate = False
+    if not (want_number or want_rear or want_plate):
         return
 
     h, w = frame.shape[:2]
@@ -570,13 +603,16 @@ def _maybe_sample_plate(
     track_id = det['track_id']
     quality = min(2.0, max(0.5, box_h / (2.0 * PLATE_MIN_BBOX_HEIGHT)))
 
-    if want_number:
-        track_meta['num_attempts'] = track_meta.get('num_attempts', 0) + 1
-        track_meta['num_max_h'] = max(track_meta.get('num_max_h', 0), box_h)
-        if async_reader is not None:
-            async_reader.submit(track_id, crop, quality)
+    if want_number or want_rear:
+        if want_number:
+            track_meta['num_attempts'] = track_meta.get('num_attempts', 0) + 1
+            track_meta['num_max_h'] = max(track_meta.get('num_max_h', 0), box_h)
         else:
-            num, nconf = _read_target_number(recognizer, crop, targets)
+            track_meta['rear_reads'] = track_meta.get('rear_reads', 0) + 1
+        if async_reader is not None:
+            async_reader.submit(track_id, crop, quality, full_scan=want_number)
+        else:
+            num, nconf = _read_target_number(recognizer, crop, targets, full_scan=want_number)
             if num:
                 number_voter.add(track_id, num, nconf, quality=quality)
 
@@ -709,6 +745,141 @@ def _lap_flags(meta: Dict[str, Any], ev: Dict[str, Any], det_conf: float) -> Lis
     if det_conf < DETECTION_CONFIDENCE:
         flags.append('low_conf')
     return flags
+
+
+def _pairing_identity(
+    track_id: int, track_data: Dict[int, Dict[str, Any]], number_voter: CarNumberVoter,
+) -> Optional[str]:
+    """Who a track is for joining crossings: its body number, or the truck."""
+    if CAR_NUMBER_ENABLED:
+        num, nconf, nvotes = number_voter.consensus(track_id)
+        if num is not None and nvotes >= CAR_NUMBER_MIN_VOTES and nconf >= CAR_NUMBER_MIN_CONF:
+            return f"№{num}"
+    label, _share = _vehicle_type_identity(track_data.get(track_id, {}))
+    return label
+
+
+def _pair_loose_crossings(
+    job_id: str,
+    counter: StartFinishCounter,
+    track_data: Dict[int, Dict[str, Any]],
+    number_voter: CarNumberVoter,
+    counted_laps: List[Dict[str, Any]],
+    track_laps: Dict[int, List[Tuple[int, str]]],
+    lap_records: List[Dict[str, Any]],
+    notify_callback,
+    logger: logging.Logger,
+) -> int:
+    """Turn loose START + FINISH of one car (by number / truck) into laps.
+
+    The lap is recorded on the FINISH track, with the FINISH screenshot taken
+    at the crossing and the best photo of either track. Screenshots and photos
+    kept for crossings that stayed loose are deleted. Returns laps added.
+    """
+    tids = set(counter.loose_track_ids) | {lap['track_id'] for lap in counted_laps}
+    identity_of = {}
+    for tid in tids:
+        ident = _pairing_identity(tid, track_data, number_voter)
+        if ident is not None:
+            identity_of[tid] = ident
+    pairs = pair_by_identity(
+        counter.loose_starts, counter.loose_finishes, counted_laps, identity_of,
+        NUMBER_PAIR_MIN_SEC, NUMBER_PAIR_MAX_SEC,
+    )
+
+    used_evidence = set()
+    for start, finish in pairs:
+        tid = finish['track_id']
+        lap_number = len(track_laps.get(tid, [])) + 1
+        start_sec, finish_sec = start['start_sec'], finish['finish_sec']
+        duration = finish_sec - start_sec
+        time_hms = format_timestamp_hms(finish_sec)
+        evidence_path = finish.get('evidence_path')
+        if evidence_path:
+            final = str(Path(EVIDENCE_DIR) / (
+                f"{job_id}_track{tid}_lap{lap_number}_{time_hms.replace(':', '_').replace('.', '_')}.jpg"
+            ))
+            try:
+                os.replace(evidence_path, final)
+                evidence_path = final
+            except OSError:
+                pass
+            used_evidence.add(evidence_path)
+        photo = None
+        if CAR_PHOTO_ENABLED:
+            for cand in (tid, start['track_id']):
+                if Path(_photo_path(job_id, cand)).exists():
+                    photo = _photo_path(job_id, cand)
+                    break
+        flags = ['near_end'] if (start.get('near_end') or finish.get('near_end')) else []
+        if finish.get('confidence') is not None and finish['confidence'] < DETECTION_CONFIDENCE:
+            flags.append('low_conf')
+        ident = identity_of[tid]
+        logger.info(
+            f"LAP: Track {tid} #{lap_number} | {ident}: START track {start['track_id']} "
+            f"{format_clock(start.get('start_clock')) or format_timestamp_hms(start_sec)} -> "
+            f"FINISH track {tid} {format_clock(finish.get('finish_clock')) or time_hms} "
+            f"dur={format_duration(duration)} (joined by {'number' if ident.startswith('№') else 'vehicle type'})"
+        )
+        track_uuid = f"{job_id}_track{tid}"
+        lap_id = record_lap(
+            job_id=job_id,
+            track_uuid=track_uuid,
+            lap_number=lap_number,
+            lap_time_seconds=finish_sec,
+            lap_time_mmss=time_hms,
+            timestamp_utc=utcnow(),
+            plate_estimate=None,
+            plate_confidence=0.0,
+            evidence_path=evidence_path,
+            car_id=None,
+            start_time_seconds=start_sec,
+            finish_time_seconds=finish_sec,
+            lap_duration_seconds=duration,
+            start_clock=start.get('start_clock'),
+            finish_clock=finish.get('finish_clock'),
+            flags=json.dumps(flags) if flags else None,
+            photo_path=photo,
+        )
+        track_laps.setdefault(tid, []).append((lap_id, track_uuid))
+        lap_record = {
+            'lap_id': lap_id,
+            'track_id': tid,
+            'track_uuid': track_uuid,
+            'lap_number': lap_number,
+            'lap_time_seconds': finish_sec,
+            'lap_time_mmss': time_hms,
+            'start_clock': format_clock(start.get('start_clock')),
+            'finish_clock': format_clock(finish.get('finish_clock')),
+            'duration': format_duration(duration),
+            'plate': "UNKNOWN",
+            'plate_confidence': 0.0,
+            'evidence_path': evidence_path,
+            'photo_path': photo,
+            'car_id': None,
+            'flags': flags,
+        }
+        lap_records.append(lap_record)
+        if notify_callback:
+            try:
+                notify_callback(lap_record)
+            except Exception as e:
+                logger.error(f"Notify callback error: {e}")
+
+    # Screenshots / photos kept only in case a lap would be joined.
+    for f in counter.loose_finishes:
+        p = f.get('evidence_path')
+        if p and p not in used_evidence:
+            Path(p).unlink(missing_ok=True)
+    if CAR_PHOTO_ENABLED:
+        for tid in counter.loose_track_ids:
+            if tid not in track_laps and not any(
+                s['track_id'] == tid for s, _f in pairs
+            ):
+                Path(_photo_path(job_id, tid)).unlink(missing_ok=True)
+    if pairs:
+        logger.info(f"Joined by car number / type: {len(pairs)} lap(s) from START and FINISH on different tracks")
+    return len(pairs)
 
 
 def draw_debug_overlay(frame, detections, counter, voter, start_line, finish_line, clock_str):
@@ -910,6 +1081,18 @@ def process_video(
     # track_id -> list of (lap_id, track_uuid) recorded for that track
     track_laps: Dict[int, List[Tuple[int, str]]] = {}
     lap_records: List[Dict] = []
+    # Laps counted on one track, for joining loose crossings after the run.
+    counted_laps: List[Dict[str, Any]] = []
+    pairing = two_line and NUMBER_PAIRING_ENABLED and hasattr(counter, "loose_finishes")
+
+    def _keep_photo(tid: int) -> bool:
+        """A car's photo is kept if it made a lap - or may still get one when
+        its loose START / FINISH is joined by number after the run."""
+        if tid in track_laps:
+            return True
+        if not pairing:
+            return False
+        return tid in counter.loose_track_ids or bool(counter.track_states.get(tid, {}).get('in_lap'))
 
     # For the final progress tick (survives an empty video).
     processed_frames = 0
@@ -977,9 +1160,11 @@ def process_video(
                 stitcher.forget_all()
                 if hasattr(counter, "track_states"):
                     counter.track_states.clear()
+                if hasattr(counter, "segment"):
+                    counter.segment = segment_id
                 for old_tid, old_meta in track_data.items():
                     old_meta["reassigned_to"] = "discontinuity"
-                    _flush_photo(job_id, old_tid, old_meta, keep=old_tid in track_laps, logger=logger)
+                    _flush_photo(job_id, old_tid, old_meta, keep=_keep_photo(old_tid), logger=logger)
                 lost_logged.update(track_data.keys())
                 clock.reset()
                 logger.warning(
@@ -1030,8 +1215,9 @@ def process_video(
                 if frame_idx - m.get('last_seen_frame', frame_idx) > MAX_STALE_FRAMES:
                     logger.info(f"Track {tid} lost (not seen for >{MAX_STALE_FRAMES} frames)")
                     lost_logged.add(tid)
-                    # Save the photo of a car that made laps; forget the others'.
-                    _flush_photo(job_id, tid, m, keep=tid in track_laps, logger=logger)
+                    # Save the photo of a car that made (or may make) laps;
+                    # forget the others'.
+                    _flush_photo(job_id, tid, m, keep=_keep_photo(tid), logger=logger)
 
             for det in detections:
                 track_id = det['cid']
@@ -1086,11 +1272,32 @@ def process_video(
                 # Lap check. Two-line mode returns a lap (with start/finish) on
                 # FINISH crossing; single-line returns a lap on each crossing.
                 if two_line:
+                    n_loose = len(counter.loose_finishes) if pairing else 0
                     ev = counter.update(
                         track_id, det['bbox'], timestamp_sec, clock_dt,
                         meta['frame_count'], frame_idx=frame_info.get('original_frame_idx'),
                         eligible=eligible,
                     )
+                    # FINISH without START: keep its screenshot - the lap may
+                    # still be joined to a START of the same car after the run.
+                    if pairing and len(counter.loose_finishes) > n_loose:
+                        loose = counter.loose_finishes[-1]
+                        loose_name = f"{job_id}_track{track_id}_finish{len(counter.loose_finishes)}.jpg"
+                        loose['evidence_path'] = str(Path(EVIDENCE_DIR) / loose_name)
+                        loose['confidence'] = float(det['confidence'])
+                        try:
+                            Path(EVIDENCE_DIR).mkdir(parents=True, exist_ok=True)
+                            cv2.imwrite(
+                                loose['evidence_path'],
+                                create_evidence_image(
+                                    frame, det['bbox'], format_timestamp_hms(loose['finish_sec']),
+                                    "?", track_id, None,
+                                ),
+                                [cv2.IMWRITE_JPEG_QUALITY, 90],
+                            )
+                        except Exception as e:
+                            logger.debug(f"Loose FINISH screenshot failed: {e}")
+                            loose['evidence_path'] = None
                 else:
                     li = counter.update(
                         track_id=track_id, bbox=det['bbox'],
@@ -1205,6 +1412,10 @@ def process_video(
                     photo_path=_photo_path(job_id, track_id) if CAR_PHOTO_ENABLED else None,
                 )
                 track_laps.setdefault(track_id, []).append((lap_id, track_uuid))
+                counted_laps.append({
+                    'track_id': track_id, 'start_sec': start_sec, 'finish_sec': finish_sec,
+                    'segment': segment_id,
+                })
 
                 lap_record = {
                     'lap_id': lap_id,
@@ -1279,7 +1490,7 @@ def process_video(
     # Best photos of cars still in view at the end (lost ones were saved already).
     if CAR_PHOTO_ENABLED:
         for tid, m in track_data.items():
-            _flush_photo(job_id, tid, m, keep=tid in track_laps, logger=logger)
+            _flush_photo(job_id, tid, m, keep=_keep_photo(tid), logger=logger)
 
     # Log cars that started a lap but never finished (incomplete at end of video).
     # Open laps dropped at an assembled-video gap are NOT counted as unpaired:
@@ -1291,6 +1502,19 @@ def process_video(
                 logger.info(f"Track {tid} ended WAITING_FINISH (incomplete lap, not counted)")
         unpaired_start = counter.unpaired_start + counter.open_laps()
         unpaired_finish = counter.unpaired_finish
+
+    # Join a START and a FINISH of the same car that landed on different
+    # tracks (the car leaves the camera between the lines).
+    if pairing:
+        counter.take_open_starts()
+        joined = _pair_loose_crossings(
+            job_id, counter, track_data, number_voter, counted_laps,
+            track_laps, lap_records, notify_callback, logger,
+        )
+        unpaired_start -= joined
+        unpaired_finish -= joined
+
+    if two_line:
         logger.info(
             f"Self-check: {unpaired_start} START without FINISH, "
             f"{unpaired_finish} FINISH without START (crossings not turned into laps)"

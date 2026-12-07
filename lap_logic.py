@@ -267,6 +267,38 @@ class StartFinishCounter:
         #   unpaired_finish: FINISH (in the lap direction) with no START before
         self.unpaired_start = 0
         self.unpaired_finish = 0
+        # The crossings themselves, for joining them after the run by car
+        # identity (identity.pair_by_identity): a car leaves the camera between
+        # START and FINISH, so the two often land on different tracks.
+        #   loose_starts:   a START whose lap was reset (timeout) - its FINISH
+        #                   never came on the same track; open laps at the end
+        #                   are added by take_open_starts()
+        #   loose_finishes: a FINISH with no START on the same track
+        # `segment` (set by the caller) stamps each one with the piece of the
+        # assembled video it is in: crossings are never joined across a gap.
+        self.loose_starts: List[Dict[str, Any]] = []
+        self.loose_finishes: List[Dict[str, Any]] = []
+        self.loose_track_ids: set = set()
+        self.segment = 0
+
+    def _loose_start(self, st: Dict[str, Any]) -> None:
+        if st.get('start_sec') is None:
+            return
+        self.loose_starts.append({
+            'track_id': st['track_id'], 'start_sec': st['start_sec'],
+            'start_clock': st.get('start_clock'), 'start_frame': st.get('start_frame'),
+            'near_end': bool(st.get('start_near_end')), 'segment': self.segment,
+        })
+        self.loose_track_ids.add(st['track_id'])
+
+    def take_open_starts(self) -> int:
+        """Move laps still open (START, no FINISH yet) to loose_starts; return how many."""
+        n = 0
+        for st in self.track_states.values():
+            if st.get('in_lap'):
+                self._loose_start(st)
+                n += 1
+        return n
 
     def open_laps(self) -> int:
         """Cars currently WAITING_FINISH (crossed START, no FINISH yet)."""
@@ -342,6 +374,7 @@ class StartFinishCounter:
                     "Track %s lap RESET by timeout (>%.0fs WAITING_FINISH, no FINISH)",
                     tid, self.max_lap_time,
                 )
+                self._loose_start(st)
                 self._reset_lap(st)
                 self.unpaired_start += 1
                 reset.append(tid)
@@ -409,6 +442,7 @@ class StartFinishCounter:
                 "Track %s lap RESET by timeout (>%.0fs after START, no FINISH)",
                 track_id, self.max_lap_time,
             )
+            self._loose_start(st)
             self._reset_lap(st)
             self.unpaired_start += 1
 
@@ -464,6 +498,12 @@ class StartFinishCounter:
             if not st['in_lap']:
                 self.unpaired_finish += 1
                 self.log.info("Track %s crossed FINISH without START - not counted", track_id)
+                self.loose_finishes.append({
+                    'track_id': track_id, 'finish_sec': ts_x, 'finish_clock': clock_x,
+                    'finish_frame': frame_idx, 'near_end': self._near_end(t),
+                    'segment': self.segment,
+                })
+                self.loose_track_ids.add(track_id)
                 continue
             last = st['last_finish_sec']
             if last is not None and (ts_x - last) < self.min_lap_time:

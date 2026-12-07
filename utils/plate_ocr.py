@@ -154,6 +154,68 @@ def pick_number_token(
     return best[1], float(best[2])
 
 
+# How much the crop is enlarged before looking for digit blobs: a rear digit is
+# only ~10-15 px tall on a car near the START line of a 2560x1440 camera.
+_BLOB_SCALE = 4.0
+
+
+def find_digit_blobs(
+    vehicle_crop: np.ndarray,
+    min_rel_height: float = 0.10,
+    max_rel_height: float = 0.20,
+) -> List[np.ndarray]:
+    """Grayscale windows around black digit-shaped marks on a light car body.
+
+    The school cars carry a single black digit next to the left tail light
+    ("1", "3"). EasyOCR's text detector does not see a lone narrow "1" as
+    text, so we find the candidates ourselves and only ask the recognizer to
+    read them. Rules, measured on ~2000 crops of two days (all real digits
+    kept, no false ones): mark height 10-20 % of the car box, narrow
+    (width/height 0.35-0.85), stroke fill 40-70 %, nearly black ink on a light
+    surround (window trims, door pillars, hinges, logos and the red "!" sign
+    are grey, colored, too small or too big), not at the very edge of the box.
+    The bottom 15 % (license plate band) is ignored.
+    """
+    if vehicle_crop is None or getattr(vehicle_crop, "size", 0) == 0:
+        return []
+    h = vehicle_crop.shape[0]
+    region = vehicle_crop[: max(1, int(h * 0.85))]
+    g = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) if region.ndim == 3 else region
+    s = _BLOB_SCALE
+    g = cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
+    _, dark = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(dark, 8)
+    gh, gw = g.shape[:2]
+    out = []
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if x <= 1 or y <= 1 or x + bw >= gw - 1 or y + bh >= gh - 1:
+            continue  # cut by the box edge: not a whole mark
+        rel = bh / (h * s)
+        if not (min_rel_height <= rel <= max_rel_height):
+            continue
+        if not (0.08 <= (x + bw / 2) / gw <= 0.92):
+            continue
+        if not (0.35 <= bw / bh <= 0.85):
+            continue
+        if not (0.40 <= area / float(bw * bh) <= 0.70):
+            continue
+        p = int(bh * 0.35)
+        x0, y0 = max(0, x - p), max(0, y - p)
+        x1, y1 = min(gw, x + bw + p), min(gh, y + bh + p)
+        win = g[y0:y1, x0:x1]
+        mark = lab[y0:y1, x0:x1] == i
+        ink = float(win[mark].mean())
+        surround = win[~mark]
+        if surround.size == 0:
+            continue
+        ring = float(surround.mean())
+        if ink > 80 or ring < 150 or ring - ink < 100:
+            continue
+        out.append(win)
+    return out
+
+
 def _levenshtein(a: str, b: str) -> int:
     """Classic edit distance (small strings, so the simple DP is fine)."""
     if a == b:
@@ -263,6 +325,49 @@ class PlateRecognizer:
     def _readtext(self, img, **kwargs):
         with self._ocr_lock:
             return self._easyocr_reader.readtext(img, **kwargs)
+
+    def _recognize(self, img, **kwargs):
+        with self._ocr_lock:
+            return self._easyocr_reader.recognize(img, **kwargs)
+
+    def read_digit_mark(
+        self,
+        vehicle_crop: np.ndarray,
+        targets: Optional[set] = None,
+        min_rel_height: float = 0.10,
+        max_rel_height: float = 0.20,
+        min_conf: float = 0.7,
+    ) -> Tuple[Optional[str], float]:
+        """Read a lone body digit (e.g. on the trunk) - see find_digit_blobs.
+
+        Only the found marks are recognised, so a car without one costs just
+        the image search (a few ms). Returns the best digit in `targets` (any
+        digit when targets is empty) with confidence >= min_conf.
+        """
+        if vehicle_crop is None or getattr(vehicle_crop, "size", 0) == 0:
+            return None, 0.0
+        self._ensure_backend()
+        if self.engine != "easyocr":
+            return None, 0.0
+        best: Tuple[Optional[str], float] = (None, 0.0)
+        try:
+            for win in find_digit_blobs(vehicle_crop, min_rel_height, max_rel_height):
+                res = self._recognize(
+                    win, horizontal_list=[[0, win.shape[1], 0, win.shape[0]]],
+                    free_list=[], allowlist="0123456789", detail=1,
+                )
+                for _box, txt, conf in res:
+                    t = (txt or "").strip()
+                    if len(t) != 1 or not t.isdigit():
+                        continue
+                    if targets and t not in targets:
+                        continue
+                    if float(conf) >= min_conf and float(conf) > best[1]:
+                        best = (t, float(conf))
+        except Exception as e:
+            logger.debug("read_digit_mark error: %s", e)
+            return None, 0.0
+        return best
 
     # -- public API ----------------------------------------------------------
 

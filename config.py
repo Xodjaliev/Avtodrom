@@ -161,6 +161,27 @@ CAR_NUMBER_MAX_ATTEMPTS = int(os.getenv("CAR_NUMBER_MAX_ATTEMPTS", 30))
 CAR_NUMBER_REOPEN_ATTEMPTS = int(os.getenv("CAR_NUMBER_REOPEN_ATTEMPTS", 8))
 CAR_NUMBER_REOPEN_GROWTH = float(os.getenv("CAR_NUMBER_REOPEN_GROWTH", 1.25))
 
+# Lone black digit on the trunk (next to the left tail light), seen from behind
+# as the car drives away over the START line. EasyOCR's detector misses a lone
+# "1", so marks of digit shape are found first and only those are read
+# (utils/plate_ocr.find_digit_blobs). Mark height as a share of the car box,
+# minimum read confidence, and how often (every N analysed frames) a car that
+# is not identified yet gets this cheap look after its normal attempts ran out.
+REAR_DIGIT_ENABLED = os.getenv("REAR_DIGIT_ENABLED", "true").lower() in ("1", "true", "yes")
+REAR_DIGIT_MIN_REL = float(os.getenv("REAR_DIGIT_MIN_REL", 0.10))
+REAR_DIGIT_MAX_REL = float(os.getenv("REAR_DIGIT_MAX_REL", 0.20))
+REAR_DIGIT_MIN_CONF = float(os.getenv("REAR_DIGIT_MIN_CONF", 0.7))
+REAR_DIGIT_EVERY_N_FRAMES = int(os.getenv("REAR_DIGIT_EVERY_N_FRAMES", 2))
+
+# A car leaves the camera between START and FINISH, so the two crossings land
+# on different tracks. After the run, a START and a later FINISH that were not
+# turned into a lap are joined when both tracks are the same car by body number
+# (or the track's only truck), and the time between them is a plausible lap
+# (a full lap takes 6-13 min; a 2-min "lap" seen on 01.12 was a short cut back).
+NUMBER_PAIRING_ENABLED = os.getenv("NUMBER_PAIRING_ENABLED", "true").lower() in ("1", "true", "yes")
+NUMBER_PAIR_MIN_SEC = float(os.getenv("NUMBER_PAIR_MIN_SEC", 300))
+NUMBER_PAIR_MAX_SEC = float(os.getenv("NUMBER_PAIR_MAX_SEC", 1200))
+
 # License-plate OCR. Off by default: the car without a body digit is identified
 # by a person from its best-angle photo attached to every lap, which is both
 # faster (plate OCR was the slowest stage) and more reliable.

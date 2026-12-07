@@ -323,6 +323,77 @@ def merge_identities(
 
 
 # --------------------------------------------------------------------------- #
+# Joining START and FINISH of one car seen on different tracks
+# --------------------------------------------------------------------------- #
+
+def pair_by_identity(
+    starts: List[Dict[str, Any]],
+    finishes: List[Dict[str, Any]],
+    laps: List[Dict[str, Any]],
+    identity_of: Dict[Any, str],
+    min_sec: float,
+    max_sec: float,
+) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Join a loose START and a later loose FINISH of the same car.
+
+    Between the lines the car is out of the camera for minutes, so it comes
+    back to FINISH as a new track; the START and the FINISH are only known to
+    be one car by its identity (body number read on both tracks, or "the
+    truck"). For each identity, in time order:
+      - a loose START opens a lap (a newer START replaces an older open one -
+        the older one's FINISH was missed);
+      - a lap already counted for that car closes whatever is open;
+      - a loose FINISH closes the open START when min_sec <= gap <= max_sec
+        and both are in the same piece of the video (`segment`). A FINISH too
+        soon after START leaves it open (a stray crossing); a too-late one
+        drops it (stale).
+    starts:   [{track_id, start_sec, segment, ...}]
+    finishes: [{track_id, finish_sec, segment, ...}]
+    laps:     [{track_id, start_sec, finish_sec, segment}] counted normally
+    identity_of: track_id -> identity key; tracks without one are skipped.
+    Returns [(start, finish)] in time order.
+    """
+    events: Dict[str, List[Tuple[float, int, str, Dict[str, Any]]]] = {}
+
+    def add(tid, t, order, kind, item):
+        key = identity_of.get(tid)
+        if key is None or t is None:
+            return
+        events.setdefault(key, []).append((float(t), order, kind, item))
+
+    # At the same moment a FINISH belongs to the lap before the START.
+    for s in starts:
+        add(s["track_id"], s.get("start_sec"), 1, "S", s)
+    for f in finishes:
+        add(f["track_id"], f.get("finish_sec"), 0, "F", f)
+    for lap in laps:
+        if lap.get("start_sec") is not None:
+            add(lap["track_id"], lap["start_sec"], 1, "L", lap)
+        add(lap["track_id"], lap.get("finish_sec"), 0, "L", lap)
+
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for key in sorted(events):
+        open_start = None
+        for t, _order, kind, item in sorted(events[key], key=lambda e: (e[0], e[1])):
+            if kind == "S":
+                open_start = item
+            elif kind == "L":
+                open_start = None
+            elif open_start is not None:
+                if open_start.get("segment", 0) != item.get("segment", 0):
+                    open_start = None
+                    continue
+                gap = t - float(open_start["start_sec"])
+                if gap < min_sec:
+                    continue
+                if gap <= max_sec:
+                    pairs.append((open_start, item))
+                open_start = None
+    pairs.sort(key=lambda p: p[1]["finish_sec"])
+    return pairs
+
+
+# --------------------------------------------------------------------------- #
 # Per-lap quality flags
 # --------------------------------------------------------------------------- #
 
