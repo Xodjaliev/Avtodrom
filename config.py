@@ -395,6 +395,10 @@ YOLO_PRESCALE = os.getenv("YOLO_PRESCALE", "true").lower() in ("1", "true", "yes
 # the video's frame size: the same network, 2-3x faster on an NVIDIA GPU.
 YOLO_TENSORRT = os.getenv("YOLO_TENSORRT", "true").lower() in ("1", "true", "yes")
 
+# Windows: don't let the laptop idle-sleep while a video is processed
+# (utils/keep_awake.py). The lid or "Sleep" still put it to sleep.
+KEEP_AWAKE_WHILE_PROCESSING = os.getenv("KEEP_AWAKE_WHILE_PROCESSING", "true").lower() in ("1", "true", "yes")
+
 # How often the pipeline reports progress to the DB (seconds).
 PROGRESS_UPDATE_INTERVAL = float(os.getenv("PROGRESS_UPDATE_INTERVAL", 3.0))
 

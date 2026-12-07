@@ -362,7 +362,15 @@ def run_assemble_job(job_id: str) -> dict:
 
 
 def run_processing_job(job_id: str) -> dict:
-    """Entry point enqueued by the web app. Processes one video end-to-end."""
+    """Entry point enqueued by the web app. Processes one video end-to-end,
+    keeping the computer from idle-sleeping meanwhile."""
+    from config import KEEP_AWAKE_WHILE_PROCESSING
+    from utils.keep_awake import keep_awake
+    with keep_awake(KEEP_AWAKE_WHILE_PROCESSING):
+        return _run_processing_job(job_id)
+
+
+def _run_processing_job(job_id: str) -> dict:
     from processor import process_video, ProcessingCancelled
 
     ensure_tables()
