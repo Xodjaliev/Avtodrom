@@ -38,7 +38,26 @@
 
 {% macro delete_button(j, label=true) -%}
   {%- if j.status not in ('queued','downloaded','processing','paused','assembling') -%}
-  <form method="post" action="/jobs/{{ j.job_id }}/delete" class="inline-form" onsubmit="return confirm('Удалить задачу «{{ job_name(j) | replace("'", "") }}»? Будут удалены её круги, фото и загруженное видео. Файл, указанный путём на сервере, не удаляется.')"><button class="btn small danger" title="Удалить задачу из истории" aria-label="Удалить задачу">🗑{% if label %}<span class="btn-label">&nbsp;Удалить</span>{% endif %}</button></form>
+  {%- if not label -%}
+  {# Job list: no delete here - the icon only leads to the job page's guarded block. #}
+  <a class="btn small" href="/jobs/{{ j.job_id }}#delete" title="Удаление — внизу страницы задачи, с подтверждением" aria-label="Перейти к удалению задачи">🗑</a>
+  {%- else -%}
+  {# Job page: three deliberate steps - open the block, tick the box, confirm. #}
+  <style>#delete > summary{list-style:none} #delete > summary::-webkit-details-marker{display:none}</style>
+  <details id="delete">
+    <summary class="btn small" style="display:inline-flex; cursor:pointer" title="Показать удаление задачи">🗑&nbsp;Удалить задачу…</summary>
+    <form method="post" action="/jobs/{{ j.job_id }}/delete" style="margin-top:12px; padding:12px 14px; border:1px solid #e8b4a0; border-radius:10px; background:#fdf3ef; max-width:640px"
+          onsubmit="return confirm('Точно удалить задачу «{{ job_name(j) | replace("'", "") }}»? Это нельзя отменить.')">
+      <p style="margin:0 0 10px">Будут удалены <b>все круги, фото и загруженное видео</b> этой задачи — вернуть их нельзя. Файл, указанный путём на сервере, не удаляется.</p>
+      <label style="display:flex; gap:8px; align-items:center; margin:0 0 12px; cursor:pointer">
+        <input type="checkbox" required onchange="this.form.querySelector('button').disabled = !this.checked">
+        Да, удалить задачу «{{ job_name(j) }}» навсегда
+      </label>
+      <button class="btn small danger" disabled>🗑&nbsp;Удалить навсегда</button>
+    </form>
+  </details>
+  <script>if (location.hash === "#delete") { var d = document.getElementById("delete"); if (d) { d.open = true; d.scrollIntoView({block: "center"}); } }</script>
+  {%- endif -%}
   {%- endif -%}
 {%- endmacro %}
 

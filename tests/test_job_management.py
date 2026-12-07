@@ -179,7 +179,13 @@ def test_list_shows_controls_per_status():
     html = client.get("/jobs/partial").text
     row = html[html.index("Готовая"):]
     row = row[:row.index("</tr>")]
-    assert f"/jobs/{d}/delete" in row and f"/jobs/{d}/stop" not in row
+    # Finished: the list only links to the guarded delete block on the job page.
+    assert f"/jobs/{d}#delete" in row and f"/jobs/{d}/delete" not in row
+    assert f"/jobs/{d}/stop" not in row
+    page = client.get(f"/jobs/{d}").text
+    block = page[page.index('<details id="delete"'):]
+    assert f"/jobs/{d}/delete" in block and 'type="checkbox" required' in block
+    assert "<button class=\"btn small danger\" disabled>" in block
 
 
 def _tiny_video(path):
