@@ -93,4 +93,6 @@ def test_report_rows_have_seek(tmp_path, monkeypatch):
     rows = rep["cars"][0]["rows"]
     assert rows[0]["seek"] == 28.0          # start 30s minus 2s lead
     assert rows[1]["seek"] == 198.0         # falls back to finish offset
+    assert rows[0]["seek_finish"] == 90.0   # finish 95s minus 5s lead
+    assert rows[1]["seek_finish"] == 195.0  # finish offset fallback
     assert rep["cars"][0]["plate"] == "№1"  # school car identity survives

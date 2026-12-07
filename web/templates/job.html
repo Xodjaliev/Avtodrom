@@ -17,7 +17,7 @@
 
   {% if video_available %}
   <video id="player" class="player" src="/video/{{ job.job_id }}" controls preload="metadata"></video>
-  <p class="hint" style="margin:0 0 14px">Когда отчёт готов, кнопка «Смотреть» у каждого круга перематывает запись на момент проезда.</p>
+  <p class="hint" style="margin:0 0 14px">Когда отчёт готов, кнопки «Старт» и «Финиш» у каждого круга перематывают запись на начало и конец круга.</p>
   {% endif %}
 
   <div id="status-block" data-job="{{ job.job_id }}"

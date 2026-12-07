@@ -744,6 +744,12 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
         if seek_base is None:
             seek_base = lap.get("lap_time_seconds")
         seek = max(0.0, float(seek_base) - 2.0) if seek_base is not None else None
+        # ...and a few seconds before the FINISH crossing (the car comes
+        # towards the camera there), so the end of the lap can be checked too.
+        fin_base = lap.get("finish_time_seconds")
+        if fin_base is None:
+            fin_base = lap.get("lap_time_seconds")
+        seek_finish = max(0.0, float(fin_base) - 5.0) if fin_base is not None else None
         g["rows"].append({
             # Rows arrive ordered by finish time: number them per car.
             "n": g["laps"],
@@ -754,6 +760,7 @@ def get_lap_report(job_id: str) -> Dict[str, Any]:
             "evidence": os.path.basename(evidence) if evidence else None,
             "photo": os.path.basename(lap["photo_path"]) if lap.get("photo_path") else None,
             "seek": seek,
+            "seek_finish": seek_finish,
             "flags": flags,
         })
 
