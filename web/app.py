@@ -90,7 +90,9 @@ def _is_mac_junk(name: str) -> bool:
     """macOS 'AppleDouble' companions (._clip.mp4, 4 KB, no video inside) that a Mac
     leaves on flash drives. They look like videos by extension, so skip them, or
     one of them aborts a whole multi-part upload with an ffprobe error."""
-    return Path(name).name.startswith("._")
+    # Split on both separators: a Windows path (E:\._clip.mp4) must be
+    # recognised on the Mac too, where a backslash is not a folder separator.
+    return name.replace("\\", "/").rsplit("/", 1)[-1].startswith("._")
 
 
 @app.exception_handler(StarletteHTTPException)
