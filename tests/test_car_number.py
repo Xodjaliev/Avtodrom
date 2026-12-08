@@ -96,3 +96,27 @@ def test_report_rows_have_seek(tmp_path, monkeypatch):
     assert rows[0]["seek_finish"] == 90.0   # finish 95s minus 5s lead
     assert rows[1]["seek_finish"] == 195.0  # finish offset fallback
     assert rep["cars"][0]["plate"] == "№1"  # school car identity survives
+
+
+# ---- when is a car "identified" by its trunk digit ----
+
+def test_one_very_confident_read_identifies_the_car():
+    import processor
+    v = CarNumberVoter()
+    v.add(1, "1", 1.00)          # 25.11 14:25 - the trunk seen once, read for sure
+    v.add(2, "3", 0.76)          # one weak read: not enough
+    v.add(3, "1", 0.60); v.add(3, "1", 0.55)   # two ordinary reads: as before
+    v.add(4, "1", 0.99); v.add(4, "3", 0.40)   # digits disagree: needs a second vote
+    assert processor._number_accepted(v, 1) == "1"
+    assert processor._number_accepted(v, 2) is None
+    assert processor._number_accepted(v, 3) == "1"
+    assert processor._number_accepted(v, 4) is None
+    assert processor._number_accepted(v, 99) is None
+
+
+def test_single_read_rule_can_be_switched_off(monkeypatch):
+    import processor
+    monkeypatch.setattr(processor, "CAR_NUMBER_SINGLE_READ_CONF", 0.0)
+    v = CarNumberVoter()
+    v.add(1, "1", 1.00)
+    assert processor._number_accepted(v, 1) is None

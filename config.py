@@ -138,6 +138,12 @@ CAR_NUMBER_MIN_CONF = float(os.getenv("CAR_NUMBER_MIN_CONF", 0.35))
 # Votes needed before a track is labeled as a school car.
 CAR_NUMBER_MIN_VOTES = int(os.getenv("CAR_NUMBER_MIN_VOTES", 2))
 
+# ...or ONE read this confident (and no other digit read on that track). A car
+# that only shows its trunk once - e.g. 25.11, 14:25 and 14:43 - is read once
+# at 0.99-1.00 and was otherwise left anonymous, losing its laps. Weaker single
+# reads (a "3" at 0.76) still need the second vote. 0 or >1 = off.
+CAR_NUMBER_SINGLE_READ_CONF = float(os.getenv("CAR_NUMBER_SINGLE_READ_CONF", 0.95))
+
 # Stop sampling the body number after this many successful reads per track.
 CAR_NUMBER_MAX_SAMPLES = int(os.getenv("CAR_NUMBER_MAX_SAMPLES", 8))
 

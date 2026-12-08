@@ -50,7 +50,7 @@ from config import (
     TRACKER_TYPE, TRACKER_REID, TRACK_CONF, TRACK_NEW_THRESH, TRACK_BUFFER_SEC,
     TRACK_MATCH_THRESH, AGNOSTIC_NMS,
     CAR_NUMBER_ENABLED, CAR_NUMBER_MIN_REL_HEIGHT, CAR_NUMBER_MIN_CONF, NUMBER_OCR_ASYNC,
-    CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES,
+    CAR_NUMBER_MIN_VOTES, CAR_NUMBER_MAX_SAMPLES, CAR_NUMBER_SINGLE_READ_CONF,
     CAR_NUMBER_CONFIRM_VOTES, CAR_NUMBER_MAX_ATTEMPTS, PLATE_OCR_ENABLED,
     CAR_NUMBER_REOPEN_ATTEMPTS, CAR_NUMBER_REOPEN_GROWTH,
     REAR_DIGIT_ENABLED, REAR_DIGIT_MIN_REL, REAR_DIGIT_MAX_REL, REAR_DIGIT_MIN_CONF,
@@ -825,6 +825,25 @@ def _flush_photo(job_id: str, track_id: int, meta: Dict[str, Any], keep: bool, l
         meta.pop('photo', None)
 
 
+def _number_accepted(number_voter: CarNumberVoter, track_id: int) -> Optional[str]:
+    """The track's body number if the reads are enough to trust it, else None.
+
+    Normally CAR_NUMBER_MIN_VOTES reads are needed. A single read is enough
+    when it is very confident (CAR_NUMBER_SINGLE_READ_CONF) and no other digit
+    was read on that track - the trunk digit reader is strict, and some cars
+    show their trunk only once on a pass.
+    """
+    num, nconf, nvotes = number_voter.consensus(track_id)
+    if num is None or nconf < CAR_NUMBER_MIN_CONF:
+        return None
+    if nvotes >= CAR_NUMBER_MIN_VOTES:
+        return num
+    if (0 < CAR_NUMBER_SINGLE_READ_CONF <= 1 and nvotes >= 1 and nconf >= CAR_NUMBER_SINGLE_READ_CONF
+            and number_voter.votes_total(track_id) == nvotes):
+        return num
+    return None
+
+
 def _track_identity(
     track_id: int,
     voter: PlateVoter,
@@ -837,9 +856,9 @@ def _track_identity(
     intentionally ignored, per track rules.
     """
     if CAR_NUMBER_ENABLED:
-        num, nconf, nvotes = number_voter.consensus(track_id)
-        if num is not None and nvotes >= CAR_NUMBER_MIN_VOTES and nconf >= CAR_NUMBER_MIN_CONF:
-            return f"№{num}", nconf, "number"
+        num = _number_accepted(number_voter, track_id)
+        if num is not None:
+            return f"№{num}", number_voter.consensus(track_id)[1], "number"
     plate, pconf, pvotes = voter.consensus(track_id)
     if plate != "UNKNOWN" and pvotes >= 1:
         return plate, pconf, "plate"
@@ -885,8 +904,8 @@ def _pairing_identity(
 ) -> Optional[str]:
     """Who a track is for joining crossings: its body number, or the truck."""
     if CAR_NUMBER_ENABLED:
-        num, nconf, nvotes = number_voter.consensus(track_id)
-        if num is not None and nvotes >= CAR_NUMBER_MIN_VOTES and nconf >= CAR_NUMBER_MIN_CONF:
+        num = _number_accepted(number_voter, track_id)
+        if num is not None:
             return f"№{num}"
     label, _share = _vehicle_type_identity(track_data.get(track_id, {}))
     return label
@@ -1779,9 +1798,7 @@ def process_video(
             plate, pconf, pvotes = voter.consensus(tid)
             number = None
             if CAR_NUMBER_ENABLED:
-                num, nconf, nvotes = number_voter.consensus(tid)
-                if num is not None and nvotes >= CAR_NUMBER_MIN_VOTES and nconf >= CAR_NUMBER_MIN_CONF:
-                    number = num
+                number = _number_accepted(number_voter, tid)
             meta = track_data.get(tid, {})
             candidates.append({
                 "cid": tid,
